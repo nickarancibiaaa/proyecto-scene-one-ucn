@@ -3,6 +3,9 @@ SCENE ONE - Tienda de reservas + Panel de gestión (Streamlit + Supabase)
 Ejecutar con:  streamlit run app.py
 """
 import re
+import hashlib
+import hmac
+import secrets
 import smtplib
 import uuid
 from datetime import timedelta
@@ -1686,9 +1689,53 @@ def admin_descuentos():
             except Exception as e:
                 st.error(f"No se pudo crear el código (¿ya existe uno con ese nombre?). Detalle técnico: {e}")
 
+def hash_password(clave):
+    sal = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", clave.encode("utf-8"), sal.encode("utf-8"), 100_000)
+    return f"{sal}${dk.hex()}"
+
+
+def verificar_clave_admin(clave_ingresada, cfg):
+    guardada = (cfg.get("admin_password_hash") or "").strip()
+    if guardada and "$" in guardada:
+        sal, dk_hex = guardada.split("$", 1)
+        dk = hashlib.pbkdf2_hmac("sha256", clave_ingresada.encode("utf-8"), sal.encode("utf-8"), 100_000)
+        return hmac.compare_digest(dk.hex().encode("utf-8"), dk_hex.encode("utf-8"))
+    adm = st.secrets.get("admin", {})
+    return hmac.compare_digest(clave_ingresada.encode("utf-8"), str(adm.get("password", "scene1234")).encode("utf-8"))
+
+
+def admin_seguridad(cfg):
+    st.subheader("Contraseña de administrador")
+    st.caption("Cambia la clave con la que inicias sesión en el panel. Se guarda encriptada en Supabase.")
+    with st.form("form_cambiar_clave", clear_on_submit=True):
+        actual = st.text_input("Contraseña actual", type="password")
+        nueva = st.text_input("Nueva contraseña", type="password")
+        confirmar = st.text_input("Repetir nueva contraseña", type="password")
+        ok = st.form_submit_button("Cambiar contraseña", use_container_width=True)
+    if ok:
+        if not actual or not nueva or not confirmar:
+            st.warning("Completa todos los campos.")
+        elif not verificar_clave_admin(actual, cfg):
+            st.error("La contraseña actual es incorrecta.")
+        elif len(nueva) < 6:
+            st.warning("La nueva contraseña debe tener al menos 6 caracteres.")
+        elif nueva != confirmar:
+            st.warning("La nueva contraseña y su confirmación no coinciden.")
+        elif nueva == actual:
+            st.warning("La nueva contraseña debe ser distinta a la actual.")
+        else:
+            try:
+                guardar_config({"admin_password_hash": hash_password(nueva)})
+                st.session_state.flash = "Contraseña de administrador actualizada"
+                st.rerun()
+            except Exception as e:
+                st.error("No se pudo guardar la nueva contraseña. Ejecuta en Supabase: "
+                         "ALTER TABLE config ADD COLUMN IF NOT EXISTS admin_password_hash TEXT; "
+                         f"Detalle: {e}")
 
 def admin_diseno(cfg):
-    st.title("Diseño de la App")
+    st.title("Diseño")
     nuevo = dict(cfg)
 
     st.subheader("Colores")
@@ -1747,6 +1794,8 @@ def admin_diseno(cfg):
 
     st.divider()
     admin_descuentos()
+    st.divider()
+    admin_seguridad(cfg)
 
 
 # ----------------------------------------------------------------------
@@ -1773,7 +1822,7 @@ with st.sidebar:
                 entrar = st.form_submit_button("Entrar", use_container_width=True)
             if entrar:
                 adm = st.secrets.get("admin", {})
-                if correo.strip() == adm.get("email", "admin@sceneone.cl") and clave == adm.get("password", "scene1234"):
+                if correo.strip() == adm.get("email", "admin@sceneone.cl") and verificar_clave_admin(clave, cfg):
                     st.session_state.admin = True
                     st.rerun()
                 else:
@@ -1781,7 +1830,7 @@ with st.sidebar:
         menu = "Tienda"
     else:
         menu = st.radio("Navegación", ["Tienda", "Reservas", "Punto de Venta",
-                                       "Inventario", "Clientes", "Finanzas y Totales", "Diseño de la App"])
+                                       "Inventario", "Clientes", "Finanzas y Totales", "Diseño"])
         st.divider()
         st.success("Sesión iniciada como Admin")
         if st.button("Cerrar sesión", use_container_width=True):
@@ -1800,7 +1849,5 @@ elif menu == "Clientes":
     admin_clientes()
 elif menu == "Finanzas y Totales":
     admin_finanzas()
-elif menu == "Diseño de la App":
+elif menu == "Diseño":
     admin_diseno(cfg)
-
-    
