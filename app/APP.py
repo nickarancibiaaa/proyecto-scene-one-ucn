@@ -102,13 +102,16 @@ def money(n):
     return "$" + f"{int(n):,}".replace(",", ".")
 
 
-def cargar_config():
+def cargar_config(estricto=False):
     try:
         r = db.table("config").select("*").eq("id", 1).execute().data
         if r:
             return {**DEFAULT_CFG, **{k: v for k, v in r[0].items() if v is not None and k != "id"}}
+        if estricto:
+            raise RuntimeError("No se encontró la configuración de la tienda")
     except Exception:
-        pass
+        if estricto:
+            raise
     return DEFAULT_CFG.copy()
 
 
@@ -674,13 +677,13 @@ def hero(cfg):
 
 
 @st.fragment(run_every="15s")
-def catalogo(cfg):
+def catalogo(cfg, modo_admin=False):
     """Catálogo: se vuelve a leer de la base de datos cada 15 segundos, así lo que se cambia
     en Inventario (productos nuevos, precios, stock, fotos) aparece solo, sin recargar la página."""
     carrito = st.session_state.carrito
-    todos = listar_productos(False)
+    todos = listar_productos(solo_activos=not modo_admin)
     prods = [p for p in todos if p.get("activo", True) and p["stock"] > 0]
-    if st.session_state.get("admin") and len(todos) > len(prods):
+    if modo_admin and len(todos) > len(prods):
         st.caption(f"Vista de administrador: {len(todos) - len(prods)} producto(s) no se muestran a los clientes "
                    "(sin stock o con 'Visible en tienda' desactivado).")
     if not prods:
@@ -733,7 +736,7 @@ def catalogo(cfg):
                         st.rerun()
 
 
-def vista_tienda(cfg):
+def vista_tienda(cfg, modo_admin=False):
     hero(cfg)
     if "carrito" not in st.session_state:
         st.session_state.carrito = {}
@@ -748,7 +751,7 @@ def vista_tienda(cfg):
     tab_cat, tab_res = st.tabs(["Catálogo", "Mi reserva"])
 
     with tab_cat:
-        catalogo(cfg)
+        catalogo(cfg, modo_admin=modo_admin)
 
     with tab_res:
         if not carrito:
@@ -1832,7 +1835,12 @@ def pagina_admin():
         if entrar:
             adm = st.secrets.get("admin", {})
             correo_configurado = adm.get("email")
-            if correo_configurado and correo.strip() == correo_configurado and verificar_clave_admin(clave, cfg):
+            try:
+                cfg_login = cargar_config(estricto=True)
+            except Exception:
+                st.error("No se pudo validar el acceso. Intenta nuevamente más tarde.")
+                return
+            if correo_configurado and correo.strip() == correo_configurado and verificar_clave_admin(clave, cfg_login):
                 st.session_state.admin = True
                 st.rerun()
             else:
@@ -1850,7 +1858,7 @@ def pagina_admin():
             st.rerun()
 
     if menu == "Tienda":
-        vista_tienda(cfg)
+        vista_tienda(cfg, modo_admin=True)
     elif menu == "Reservas":
         admin_reservas()
     elif menu == "Punto de Venta":
