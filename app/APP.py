@@ -1826,6 +1826,46 @@ def pagina_publica():
         [data-testid="stExpandSidebarButton"], [data-testid="collapsedControl"] {
             display: none !important;
         }
+
+        /* Ocultar el menú técnico y los adornos del framework solo en la tienda. */
+        #MainMenu, [data-testid="stMainMenu"],
+        [data-testid="stAppDeployButton"], [data-testid="stDecoration"],
+        [data-testid="stFooter"], [data-testid="stAppViewerBadge"] {
+            display: none !important;
+        }
+
+        /* Mantener el logo y los indicadores de carga del encabezado. */
+        [data-testid="stMainBlockContainer"] {
+            padding-top: 3.75rem;
+            padding-bottom: 3rem;
+        }
+
+        /* Navegación comercial: mantener tabs nativos, foco y selección accesibles. */
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 0.75rem;
+        }
+        .stTabs [data-baseweb="tab"] {
+            min-height: 3rem;
+            padding: 0.5rem 1rem;
+        }
+        .stTabs [data-baseweb="tab"] p {
+            font-size: 1rem;
+            font-weight: 600;
+        }
+
+        @media (max-width: 640px) {
+            [data-testid="stMainBlockContainer"] {
+                padding-left: 1rem;
+                padding-right: 1rem;
+                padding-top: 3.5rem;
+            }
+            .stTabs [data-baseweb="tab-list"] {
+                gap: 0.25rem;
+            }
+            .stTabs [data-baseweb="tab"] {
+                padding: 0.5rem 0.75rem;
+            }
+        }
         </style>
         """,
         unsafe_allow_html=True,
