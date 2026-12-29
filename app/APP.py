@@ -1817,10 +1817,19 @@ if "flash" in st.session_state:
 
 
 def pagina_publica():
-    # La tienda pública no muestra controles de administración.
-    with st.sidebar:
-        st.markdown(f"## {cfg['nombre_tienda']}")
-        st.caption("Reserva tus prendas")
+    # La tienda ocupa el ancho disponible y no crea una barra lateral.
+    st.set_page_config(initial_sidebar_state="collapsed")
+    st.markdown(
+        """
+        <style>
+        [data-testid="stSidebar"], [data-testid="stSidebarCollapsedControl"],
+        [data-testid="stExpandSidebarButton"], [data-testid="collapsedControl"] {
+            display: none !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
     vista_tienda(cfg)
 
 
