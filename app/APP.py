@@ -1702,7 +1702,8 @@ def verificar_clave_admin(clave_ingresada, cfg):
         dk = hashlib.pbkdf2_hmac("sha256", clave_ingresada.encode("utf-8"), sal.encode("utf-8"), 100_000)
         return hmac.compare_digest(dk.hex().encode("utf-8"), dk_hex.encode("utf-8"))
     adm = st.secrets.get("admin", {})
-    return hmac.compare_digest(clave_ingresada.encode("utf-8"), str(adm.get("password", "scene1234")).encode("utf-8"))
+    clave_configurada = adm.get("password")
+    return bool(clave_configurada) and hmac.compare_digest(clave_ingresada.encode("utf-8"), str(clave_configurada).encode("utf-8"))
 
 
 def admin_seguridad(cfg):
@@ -1804,31 +1805,42 @@ def admin_diseno(cfg):
 cfg = cargar_config()
 aplicar_estilos(cfg)
 if cfg.get("logo_url"):
-    st.logo(cfg["logo_url"], size="large")  # logo fijo arriba a la izquierda, independiente del banner
+    st.logo(cfg["logo_url"], size="large")
 
 if "admin" not in st.session_state:
     st.session_state.admin = False
 if "flash" in st.session_state:
     st.toast(st.session_state.pop("flash"))
 
-with st.sidebar:
-    st.markdown(f"## {'Panel ' if st.session_state.admin else ''}{cfg['nombre_tienda']}")
-    if not st.session_state.admin:
+
+def pagina_publica():
+    # La tienda pública no muestra controles de administración.
+    with st.sidebar:
+        st.markdown(f"## {cfg['nombre_tienda']}")
         st.caption("Reserva tus prendas")
-        with st.expander("Acceso administrador"):
-            with st.form("login"):
-                correo = st.text_input("Correo")
-                clave = st.text_input("Contraseña", type="password")
-                entrar = st.form_submit_button("Entrar", use_container_width=True)
-            if entrar:
-                adm = st.secrets.get("admin", {})
-                if correo.strip() == adm.get("email", "admin@sceneone.cl") and verificar_clave_admin(clave, cfg):
-                    st.session_state.admin = True
-                    st.rerun()
-                else:
-                    st.error("Correo o contraseña incorrectos")
-        menu = "Tienda"
-    else:
+    vista_tienda(cfg)
+
+
+def pagina_admin():
+    if not st.session_state.admin:
+        st.title("Administración — SCENE ONE")
+        st.caption("Acceso reservado al equipo autorizado.")
+        with st.form("login"):
+            correo = st.text_input("Correo")
+            clave = st.text_input("Contraseña", type="password")
+            entrar = st.form_submit_button("Entrar", use_container_width=True)
+        if entrar:
+            adm = st.secrets.get("admin", {})
+            correo_configurado = adm.get("email")
+            if correo_configurado and correo.strip() == correo_configurado and verificar_clave_admin(clave, cfg):
+                st.session_state.admin = True
+                st.rerun()
+            else:
+                st.error("Correo o contraseña incorrectos")
+        return
+
+    with st.sidebar:
+        st.markdown(f"## Panel {cfg['nombre_tienda']}")
         menu = st.radio("Navegación", ["Tienda", "Reservas", "Punto de Venta",
                                        "Inventario", "Clientes", "Finanzas y Totales", "Diseño"])
         st.divider()
@@ -1837,17 +1849,24 @@ with st.sidebar:
             st.session_state.admin = False
             st.rerun()
 
-if menu.startswith("Tienda"):
-    vista_tienda(cfg)
-elif menu == "Reservas":
-    admin_reservas()
-elif menu == "Punto de Venta":
-    admin_pos()
-elif menu == "Inventario":
-    admin_inventario()
-elif menu == "Clientes":
-    admin_clientes()
-elif menu == "Finanzas y Totales":
-    admin_finanzas()
-elif menu == "Diseño":
-    admin_diseno(cfg)
+    if menu == "Tienda":
+        vista_tienda(cfg)
+    elif menu == "Reservas":
+        admin_reservas()
+    elif menu == "Punto de Venta":
+        admin_pos()
+    elif menu == "Inventario":
+        admin_inventario()
+    elif menu == "Clientes":
+        admin_clientes()
+    elif menu == "Finanzas y Totales":
+        admin_finanzas()
+    elif menu == "Diseño":
+        admin_diseno(cfg)
+
+
+# Ambas rutas están registradas; no se muestra un enlace público a administración.
+st.navigation([
+    st.Page(pagina_publica, title=NOMBRE_TIENDA, default=True),
+    st.Page(pagina_admin, title="Administración — SCENE ONE", url_path="admin"),
+], position="hidden").run()
