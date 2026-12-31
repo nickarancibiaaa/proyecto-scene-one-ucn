@@ -2,6 +2,9 @@
 SCENE ONE - Tienda de reservas + Panel de gestión (Streamlit + Supabase)
 Ejecutar con:  streamlit run app.py
 """
+import os
+import base64
+import time
 import re
 import hashlib
 import hmac
@@ -173,10 +176,56 @@ def renombrar_opcion(tipo, viejo, nuevo):
 
 
 def subir_imagen(archivo, carpeta="productos"):
+    if carpeta not in {"productos", "logos", "banners"}:
+        raise ValueError("Carpeta pública no permitida")
     ext = archivo.name.split(".")[-1].lower()
     ruta = f"{carpeta}/{uuid.uuid4().hex}.{ext}"
     db.storage.from_("imagenes").upload(ruta, archivo.getvalue(), {"content-type": archivo.type or "application/octet-stream"})
     return db.storage.from_("imagenes").get_public_url(ruta)
+
+
+BUCKET_COMPROBANTES = "comprobantes"
+LIMITE_COMPROBANTE = 5 * 1024 * 1024
+
+
+def formato_comprobante(datos):
+    """Reconoce formatos raster permitidos; no admite SVG, HTML ni archivos mayores al límite."""
+    if not isinstance(datos, bytes) or not 0 < len(datos) <= LIMITE_COMPROBANTE:
+        raise ValueError("Tamaño de comprobante no permitido")
+    if datos.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png", "image/png"
+    if datos.startswith(b"\xff\xd8\xff"):
+        return "jpg", "image/jpeg"
+    if datos[:4] == b"RIFF" and datos[8:12] == b"WEBP":
+        return "webp", "image/webp"
+    raise ValueError("Formato de comprobante no permitido")
+
+
+def bucket_privado_comprobantes():
+    # Nunca confiar en el nombre del bucket: verificar que no sea público.
+    if not st.session_state.get("admin") or st.session_state.get("contexto_tienda") != "admin":
+        raise PermissionError("Acceso administrativo requerido")
+    bucket = db.storage.get_bucket(BUCKET_COMPROBANTES)
+    if getattr(bucket, "public", None) is not False:
+        raise RuntimeError("Almacenamiento de comprobantes no privado")
+    return db.storage.from_(BUCKET_COMPROBANTES)
+
+
+def subir_comprobante(archivo):
+    datos = archivo.getvalue()
+    ext, mime = formato_comprobante(datos)
+    ruta = f"{uuid.uuid4().hex}.{ext}"
+    bucket_privado_comprobantes().upload(ruta, datos, {"content-type": mime, "upsert": "false"})
+    # El campo histórico url conserva una referencia interna, nunca un enlace público.
+    return "privado:" + ruta
+
+
+def leer_comprobante(referencia):
+    if not isinstance(referencia, str) or not re.fullmatch(r"privado:[0-9a-f]{32}\.(png|jpg|webp)", referencia):
+        raise ValueError("Referencia de comprobante no permitida")
+    datos = bucket_privado_comprobantes().download(referencia.removeprefix("privado:"))
+    _, mime = formato_comprobante(datos)
+    return datos, mime
 
 
 def validar_descuento(codigo):
@@ -254,28 +303,36 @@ def ahora():
     return pd.Timestamp.now(tz="UTC").isoformat()
 
 
-def registrar_cliente(nombre, instagram, email, total, fecha=None):
+def registrar_cliente(nombre, instagram, email, total, fecha=None, usuario_id=None):
     """Crea o actualiza al cliente (acumula compras y total gastado). Devuelve su id."""
     ig = normalizar_instagram(instagram)
-    clave = clave_cliente(ig, nombre)
+    clave = f"cuenta:{usuario_id}" if usuario_id else clave_cliente(ig, nombre)
     fecha = fecha or ahora()
-    existente = db.table("clientes").select("*").eq("clave", clave).limit(1).execute().data
+    consulta = db.table("clientes").select("*")
+    if usuario_id:
+        consulta = consulta.eq("usuario_id", usuario_id)
+    else:
+        consulta = consulta.eq("clave", clave)
+    existente = consulta.limit(1).execute().data
     if existente:
         c = existente[0]
         db.table("clientes").update({
             "nombre": c.get("nombre") or nombre or "Sin nombre",
             "instagram": c.get("instagram") or ig or None,
-            "email": c.get("email") or email or None,
+            "email": (email if usuario_id else c.get("email") or email) or None,
             "compras": a_int(c.get("compras")) + 1,
             "total_gastado": a_int(c.get("total_gastado")) + a_int(total),
             "ultima_compra": fecha,
         }).eq("id", c["id"]).execute()
         return c["id"]
-    nuevo = db.table("clientes").insert({
+    datos_cliente = {
         "nombre": nombre or "Sin nombre", "instagram": ig or None, "clave": clave,
         "email": email or None, "compras": 1, "total_gastado": a_int(total),
         "primera_compra": fecha, "ultima_compra": fecha,
-    }).execute().data
+    }
+    if usuario_id:
+        datos_cliente["usuario_id"] = usuario_id
+    nuevo = db.table("clientes").insert(datos_cliente).execute().data
     return nuevo[0]["id"]
 
 
@@ -286,7 +343,7 @@ def metodo_resumen(pagos):
     return metodos.pop() if len(metodos) == 1 else "Mixto"
 
 
-def finalizar_compra(items, cliente, instagram, email, nota, pagos, origen, reserva_id=None, descontar_stock=True, descuento=None):
+def finalizar_compra(items, cliente, instagram, email, nota, pagos, origen, reserva_id=None, descontar_stock=True, descuento=None, usuario_id=None):
     """Crea la compra con sus pagos y comprobantes, las ventas por prenda y actualiza al cliente.
     Devuelve (compra, mensaje_de_error)."""
     subtotal = sum(a_int(i["precio"]) * a_int(i["cantidad"]) for i in items)
@@ -300,12 +357,14 @@ def finalizar_compra(items, cliente, instagram, email, nota, pagos, origen, rese
                 actuales[it["id"]] = r[0]["stock"] if r else 0
                 if actuales[it["id"]] < it["cantidad"]:
                     return None, f"No hay stock suficiente de {it['nombre']}."
-        cliente_id = registrar_cliente(cliente, instagram, email, total)
+        cliente_id = registrar_cliente(cliente, instagram, email, total, usuario_id=usuario_id)
         datos = {
             "cliente_id": cliente_id, "cliente": cliente, "instagram": normalizar_instagram(instagram) or None,
             "email": email or None, "nota": nota or None, "items": items, "total": total,
             "pagos": pagos, "origen": origen, "reserva_id": reserva_id,
         }
+        if usuario_id:
+            datos["usuario_id"] = usuario_id
         if monto_desc:
             datos.update({"subtotal": subtotal, "descuento_codigo": descuento.get("codigo"),
                           "descuento_pct": a_int(descuento.get("pct")), "descuento_monto": monto_desc})
@@ -379,7 +438,8 @@ def concretar_reserva(reserva, pagos):
     compra, err = finalizar_compra(reserva["items"], reserva["cliente"], reserva.get("instagram"), reserva.get("email"),
                                    reserva.get("nota"), pagos, "reserva", reserva["id"], descontar_stock=False,
                                    descuento=({"codigo": reserva.get("descuento_codigo"), "pct": reserva.get("descuento_pct"),
-                                               "monto": reserva.get("descuento_monto")} if a_int(reserva.get("descuento_monto")) else None))
+                                               "monto": reserva.get("descuento_monto")} if a_int(reserva.get("descuento_monto")) else None),
+                                   usuario_id=reserva.get("usuario_id"))
     if err:
         return None, err
     db.table("reservas").update({"estado": "vendida", "pagos": pagos}).eq("id", reserva["id"]).execute()
@@ -413,8 +473,8 @@ def enviar_correo(destino, asunto, texto, html):
                 srv.login(usuario, clave)
                 srv.send_message(msg)
         return True
-    except Exception as e:
-        print(f"[correo] no se pudo enviar a {destino}: {e}")
+    except Exception:
+        print("[correo] No se pudo enviar el correo de reserva.")
         return False
 
 
@@ -514,10 +574,10 @@ def comprobante_html(c):
     pagos = "".join(
         f"<tr><td>{esc(str(p['metodo']))}</td><td style='text-align:right'>{money(a_int(p.get('monto')))}</td></tr>"
         for p in (c.get("pagos") or []))
-    capturas = "".join(
-        f"<p style='margin:8px 0'><b>Comprobante de transferencia</b><br>"
-        f"<img src='{esc(p['url'], quote=True)}' style='max-width:100%;max-height:340px'></p>"
-        for p in (c.get("pagos") or []) if p.get("url"))
+    # Las capturas bancarias son evidencia interna: no incluirlas en documentos descargables.
+    capturas = ("<p style='font-size:12px;color:#555'>Las capturas de transferencia "
+                "se conservan en el panel administrativo.</p>"
+                if any(p.get("url") for p in (c.get("pagos") or [])) else "")
     datos = f"<b>Cliente:</b> {esc(c.get('cliente') or '')}<br>"
     if c.get("instagram"):
         datos += f"<b>Instagram:</b> @{esc(c['instagram'])}<br>"
@@ -676,8 +736,311 @@ def hero(cfg):
     st.markdown(html, unsafe_allow_html=True)
 
 
+# ----------------------------------------------------------------------
+# DEV-004: CUENTAS DE CLIENTES (separadas de la sesión administrativa)
+# ----------------------------------------------------------------------
+def cuentas_habilitadas():
+    return os.environ.get("SCENE_ONE_ACCOUNTS_ENABLED", "").lower() == "true"
+
+
+def correo_beta_autorizado(correo):
+    # Durante la beta, solo cuentas autorizadas por el equipo. Sin lista, denegar.
+    permitidos = {x.strip().casefold() for x in os.environ.get("SCENE_ONE_BETA_EMAILS", "").split(",") if x.strip()}
+    return bool(correo and correo.strip().casefold() in permitidos)
+
+
+def cliente_auth():
+    # Nunca usar el cliente global privilegiado para autenticar clientes.
+    # Una instancia y sus tokens viven únicamente en la sesión de Streamlit.
+    if "cliente_auth" not in st.session_state:
+        key = os.environ.get("SUPABASE_AUTH_KEY", "")
+        if not key.startswith("sb_publishable_"):
+            raise RuntimeError("Auth no configurado")
+        st.session_state.cliente_auth = create_client(st.secrets["SUPABASE_URL"], key)
+    return st.session_state.cliente_auth
+
+
+def usuario_verificado():
+    auth = cliente_auth().auth
+    if auth.get_session() is None:
+        return None
+    # get_user verifica el token en el servidor de Auth; no confiar en datos del formulario.
+    usuario = auth.get_user().user
+    if (not usuario or not usuario.email or not usuario.email_confirmed_at
+            or getattr(usuario, "is_anonymous", False) or not correo_beta_autorizado(usuario.email)):
+        return None
+    return usuario
+
+
+def limpiar_sesion_cliente(conservar_auth=False):
+    """Borra datos personales y del carrito; nunca transfiere una cuenta a otra."""
+    for k in list(st.session_state.keys()):
+        if conservar_auth and k == "cliente_auth":
+            continue
+        if k in {"cliente_auth", "carrito", "carrito_usuario", "carrito_version",
+                 "ultima_reserva", "reserva_ok", "codigo_descuento", "solicitud_cuenta",
+                 "cuenta_correo_pendiente", "cuenta_correo", "cuenta_aviso", "res_n",
+                 "ultimo_comprobante"} or k.startswith(
+                     ("res_nombre_", "res_mail_", "res_ig_", "res_nota_", "cq_", "cod_in_",
+                      "cant_", "talla_", "del_", "add_", "res_enviar_", "aplicar_cod_")):
+            st.session_state.pop(k, None)
+
+
+def separar_contextos_tienda(contexto):
+    """No compartir carritos, datos de compra ni cliente Auth con el panel."""
+    anterior = st.session_state.get("contexto_tienda")
+    if anterior is not None and anterior != contexto:
+        limpiar_sesion_cliente()
+        if anterior == "admin":
+            st.session_state.admin = False
+    st.session_state.contexto_tienda = contexto
+
+
+def cantidades_carrito(carrito):
+    return {str(pid): int(it["cantidad"]) for pid, it in carrito.items() if int(it["cantidad"]) > 0}
+
+
+def cantidades_validas(cantidades):
+    return (isinstance(cantidades, dict) and len(cantidades) <= 50 and
+            all(re.fullmatch(r"[1-9][0-9]{0,17}", pid) is not None
+                and type(cantidad) is int and 1 <= cantidad <= 999
+                for pid, cantidad in cantidades.items() if isinstance(pid, str))
+            and all(isinstance(pid, str) for pid in cantidades))
+
+
+def reconstruir_carrito(cantidades):
+    # Los precios, nombres y disponibilidad provienen siempre de productos reales.
+    productos = {str(p["id"]): p for p in listar_productos(True)}
+    carrito = {}
+    for pid, cantidad in cantidades.items():
+        p = productos.get(str(pid))
+        if not p or type(cantidad) is not int:
+            continue
+        cantidad = min(cantidad, a_int(p["stock"]), 999)
+        if cantidad > 0 and len(carrito) < 50:
+            carrito[p["id"]] = {"id": p["id"], "nombre": p["nombre"], "talla": p.get("talla"),
+                                 "precio": p["precio"], "cantidad": cantidad, "imagen_url": p.get("imagen_url")}
+    return carrito
+
+
+def combinar_carritos(guardado, invitado):
+    """Al iniciar sesión, conservar la mayor cantidad por variante, no sumarlas."""
+    cantidades = dict(guardado)
+    for pid, cantidad in invitado.items():
+        previo = cantidades.get(pid, 0)
+        cantidades[pid] = max(previo if type(previo) is int else 0, cantidad)
+    return cantidades
+
+
+def guardar_carrito_cuenta(carrito, usuario_id):
+    try:
+        usuario = usuario_verificado()
+    except Exception:
+        usuario = None
+    if not usuario or str(usuario.id) != str(usuario_id):
+        limpiar_sesion_cliente()
+        st.session_state.cuenta_aviso = "Tu sesión terminó. Ingresa nuevamente para recuperar tu carrito."
+        st.rerun()
+    if st.session_state.get("carrito_usuario") != str(usuario_id):
+        st.error("No se pudo confirmar la cuenta propietaria del carrito.")
+        st.stop()
+    cantidades = cantidades_carrito(carrito)
+    if not cantidades_validas(cantidades):
+        st.error("El carrito admite hasta 50 variantes y 999 unidades por variante.")
+        st.stop()
+    version = st.session_state.get("carrito_version")
+    try:
+        tabla = cliente_auth().table("carritos_clientes")
+        datos = {"items": cantidades, "actualizado_en": ahora()}
+        if version is None:
+            filas = tabla.insert({**datos, "usuario_id": str(usuario.id)}).execute().data
+        else:
+            filas = tabla.update(datos).eq("usuario_id", str(usuario.id)).eq(
+                "actualizado_en", version).execute().data
+    except Exception:
+        st.error("No se pudo verificar el guardado. Vuelve a cargar el carrito antes de intentar otra vez.")
+        if st.button("Volver a cargar carrito", key="cuenta_recargar_carrito"):
+            st.rerun()
+        st.stop()
+    if not filas:
+        st.session_state.cuenta_aviso = "Tu carrito cambió en otra sesión. Se recuperó la versión más reciente."
+        st.rerun()
+    st.session_state.carrito_version = filas[0]["actualizado_en"]
+    st.session_state.carrito = carrito
+    st.session_state.pop("solicitud_cuenta", None)
+
+
+def cargar_carrito_cuenta(usuario):
+    uid = str(usuario.id)
+    anterior = st.session_state.get("carrito_usuario")
+    if anterior is not None and anterior != uid:
+        limpiar_sesion_cliente(conservar_auth=True)
+    try:
+        filas = cliente_auth().table("carritos_clientes").select("items,actualizado_en").eq(
+            "usuario_id", uid).limit(1).execute().data
+        guardado = (filas[0].get("items") or {}) if filas else {}
+        if not isinstance(guardado, dict):
+            raise ValueError("Carrito inválido")
+        cantidades = dict(guardado)
+        # Un carrito de visita solo se incorpora tras autenticar, no al cambiar de cuenta.
+        if anterior is None:
+            cantidades = combinar_carritos(guardado, cantidades_carrito(st.session_state.get("carrito", {})))
+        carrito = reconstruir_carrito(cantidades)
+    except Exception:
+        st.error("No se pudo recuperar tu carrito. No se ha reemplazado por un carrito vacío.")
+        if st.button("Reintentar recuperación", key="cuenta_recuperar_carrito"):
+            st.rerun()
+        st.stop()
+    st.session_state.carrito_usuario = uid
+    st.session_state.carrito_version = filas[0]["actualizado_en"] if filas else None
+    if cantidades_carrito(carrito) != cantidades:
+        st.info("Ajustamos tu carrito según las prendas y cantidades disponibles.")
+    if not filas or cantidades_carrito(carrito) != guardado:
+        guardar_carrito_cuenta(carrito, uid)
+    st.session_state.carrito = carrito
+
+
+def codigo_otp_valido(token):
+    return isinstance(token, str) and re.fullmatch(r"[0-9]{8}", token.strip()) is not None
+
+
+def panel_cuenta():
+    aviso = st.session_state.pop("cuenta_aviso", None)
+    if aviso:
+        st.info(aviso)
+    try:
+        usuario = usuario_verificado()
+    except Exception:
+        # Ante error de Auth no mostramos ni reutilizamos datos privados anteriores.
+        if st.session_state.get("carrito_usuario"):
+            limpiar_sesion_cliente()
+        st.warning("No se pudo comprobar el acceso a tu cuenta. Puedes explorar el catálogo e intentar ingresar nuevamente.")
+        usuario = None
+    if usuario:
+        cargar_carrito_cuenta(usuario)
+        with st.expander("Mi cuenta · " + usuario.email):
+            st.caption("Correo verificado. Tu carrito se guarda en tu cuenta.")
+            st.caption("Si recargas o cambias de dispositivo, vuelve a ingresar para recuperarlo.")
+            if st.button("Cerrar sesión de cliente", key="cuenta_salir"):
+                try:
+                    cliente_auth().auth.sign_out()
+                    aviso = "Sesión de cliente cerrada."
+                except Exception:
+                    aviso = "Se cerró tu acceso en esta página, pero no se pudo confirmar la revocación remota."
+                limpiar_sesion_cliente()
+                st.session_state.cuenta_aviso = aviso
+                st.rerun()
+        return usuario
+
+    if st.session_state.get("carrito_usuario"):
+        limpiar_sesion_cliente()
+    pendiente = st.session_state.get("cuenta_correo_pendiente")
+    with st.expander("Mi cuenta · Crear cuenta / Iniciar sesión", expanded=bool(pendiente)):
+        st.caption("Te enviaremos un código de acceso al correo. La primera verificación activa tu cuenta.")
+        st.caption("Puedes explorar la tienda sin cuenta. El carrito se guarda cuando ingresas.")
+        st.caption("Acceso limitado a participantes autorizados durante la beta.")
+        with st.form("cuenta_enviar_codigo"):
+            correo = st.text_input("Correo electrónico", key="cuenta_correo", max_chars=254)
+            enviar_codigo = st.form_submit_button("Enviar código")
+        if enviar_codigo:
+            if not correo_valido(correo.strip()):
+                st.warning("Escribe un correo válido.")
+            elif not correo_beta_autorizado(correo):
+                st.info("El acceso de clientes se encuentra en una beta cerrada. Contacta al equipo de Scene One.")
+            else:
+                try:
+                    cliente_auth().auth.sign_in_with_otp({
+                        "email": correo.strip(), "options": {"should_create_user": True}
+                    })
+                    st.session_state.cuenta_correo_pendiente = correo.strip()
+                    st.success("Revisa tu correo e ingresa el código. Si no lo ves, revisa spam.")
+                except Exception:
+                    st.error("No se pudo enviar el código. Espera al menos 60 segundos antes de reintentar.")
+        pendiente = st.session_state.get("cuenta_correo_pendiente")
+        if pendiente:
+            st.caption("Código solicitado para " + pendiente)
+            with st.form("cuenta_verificar_codigo", clear_on_submit=True):
+                token = st.text_input("Código de acceso (8 dígitos)", type="password", max_chars=8)
+                verificar = st.form_submit_button("Verificar e ingresar")
+            if verificar:
+                if not codigo_otp_valido(token):
+                    st.warning("Introduce los ocho dígitos del código recibido.")
+                else:
+                    try:
+                        cliente_auth().auth.verify_otp({"email": pendiente, "token": token.strip(), "type": "email"})
+                        verificado = usuario_verificado()
+                        if not verificado or verificado.email.casefold() != pendiente.casefold():
+                            raise RuntimeError("Cuenta no verificada")
+                    except Exception:
+                        # No conservar un cliente Auth parcialmente autenticado.
+                        st.session_state.pop("cliente_auth", None)
+                        st.error("No se pudo verificar el código. Comprueba que sea correcto y no haya vencido.")
+                    else:
+                        st.session_state.pop("cuenta_correo_pendiente", None)
+                        st.session_state.pop("ultima_reserva", None)
+                        st.session_state.pop("reserva_ok", None)
+                        st.rerun()
+    return None
+
+
+def mostrar_historial_cuenta(usuario):
+    try:
+        # RLS y permisos por columna impiden leer reservas de otras cuentas o comprobantes internos.
+        filas = cliente_auth().table("reservas").select("id,items,total,estado,creado_en").eq(
+            "usuario_id", str(usuario.id)).order("creado_en", desc=True).limit(100).execute().data or []
+        compras = cliente_auth().table("compras").select("id,reserva_id,items,total,creado_en").eq(
+            "usuario_id", str(usuario.id)).order("creado_en", desc=True).limit(100).execute().data or []
+    except Exception:
+        st.error("No se pudo consultar el historial.")
+        return
+    st.subheader("Reservas")
+    if not filas:
+        st.info("Todavía no tienes reservas vinculadas a esta cuenta.")
+    estados = {"pendiente": "Pendiente de coordinación", "vendida": "Venta confirmada", "cancelada": "Cancelada"}
+    for r in filas:
+        with st.expander(f"Reserva N° {r['id']:06d} · {estados.get(r['estado'], 'Estado por confirmar')}"):
+            st.caption(str(r.get("creado_en") or "")[:10])
+            for it in r.get("items") or []:
+                st.write(f"{it['cantidad']} × {it['nombre']} · Talla {it.get('talla') or 'única'}")
+            st.write("Total de la reserva: " + money(r["total"]))
+    if len(filas) == 100:
+        st.caption("Se muestran las 100 reservas más recientes.")
+    st.subheader("Compras confirmadas")
+    if not compras:
+        st.caption("Aún no tienes compras confirmadas vinculadas a tu cuenta.")
+    for compra in compras:
+        with st.expander(f"Compra N° {compra['id']:06d} · {money(compra['total'])}"):
+            st.caption(str(compra.get("creado_en") or "")[:10])
+            if compra.get("reserva_id"):
+                st.caption(f"Reserva asociada N° {compra['reserva_id']:06d}")
+            for it in compra.get("items") or []:
+                st.write(f"{it['cantidad']} × {it['nombre']} · Talla {it.get('talla') or 'única'}")
+    if len(compras) == 100:
+        st.caption("Se muestran las 100 compras más recientes.")
+
+
+def confirmar_reserva_cuenta(usuario, nombre, instagram, nota, carrito, codigo, total):
+    try:
+        vigente = usuario_verificado()
+        if not vigente or str(vigente.id) != str(usuario.id):
+            return False, "Tu sesión expiró. Ingresa nuevamente."
+        solicitud = st.session_state.setdefault("solicitud_cuenta", str(uuid.uuid4()))
+        resultado = db.rpc("crear_reserva_cuenta", {
+            "p_usuario": str(vigente.id), "p_solicitud": solicitud,
+            "p_items": cantidades_carrito(carrito), "p_cliente": nombre,
+            "p_instagram": instagram or "", "p_nota": nota or "", "p_codigo": codigo or "",
+            "p_total": int(total), "p_email": vigente.email
+        }).execute().data
+        if not isinstance(resultado, dict) or "id" not in resultado:
+            return False, "No pudimos verificar el resultado. Revisa tu historial antes de volver a intentar."
+        st.session_state.pop("solicitud_cuenta", None)
+        return True, resultado
+    except Exception:
+        return False, "No se pudo confirmar la reserva. Revisa tu historial, stock y precios antes de volver a intentar."
+
+
 @st.fragment(run_every="15s")
-def catalogo(cfg, modo_admin=False):
+def catalogo(cfg, modo_admin=False, usuario=None):
     """Catálogo: se vuelve a leer de la base de datos cada 15 segundos, así lo que se cambia
     en Inventario (productos nuevos, precios, stock, fotos) aparece solo, sin recargar la página."""
     carrito = st.session_state.carrito
@@ -722,21 +1085,30 @@ def catalogo(cfg, modo_admin=False):
                 p = por_talla[talla]
                 st.markdown(f"<div class='precio'>{money(p['precio'])}</div>", unsafe_allow_html=True)
                 ya = carrito.get(p["id"], {}).get("cantidad", 0)
-                disponible = a_int(p["stock"]) - ya           # el cliente no ve el stock, solo no puede pasarse de él
+                disponible = (min(a_int(p["stock"]), 999) if usuario else a_int(p["stock"])) - ya
+                if usuario and p["id"] not in carrito and len(carrito) >= 50:
+                    st.caption("Tu carrito alcanzó el máximo de variantes.")
+                    continue
                 if disponible <= 0:
                     st.caption("Ya tienes en tu reserva todas las unidades disponibles de esta talla.")
                 else:
                     cantidad = st.number_input("Cantidad", min_value=1, max_value=disponible, value=1, step=1,
                                                key=f"cant_{p['id']}_{disponible}")
                     if st.button("Agregar a mi reserva", key=f"add_{p['id']}", use_container_width=True):
-                        carrito[p["id"]] = {"id": p["id"], "nombre": p["nombre"], "talla": p.get("talla"),
-                                            "precio": p["precio"], "cantidad": ya + int(cantidad),
-                                            "imagen_url": p.get("imagen_url") or foto}
+                        nuevo_carrito = dict(carrito)
+                        nuevo_carrito[p["id"]] = {"id": p["id"], "nombre": p["nombre"], "talla": p.get("talla"),
+                                                  "precio": p["precio"], "cantidad": ya + int(cantidad),
+                                                  "imagen_url": p.get("imagen_url") or foto}
+                        if usuario:
+                            guardar_carrito_cuenta(nuevo_carrito, usuario.id)
+                        else:
+                            st.session_state.carrito = nuevo_carrito
                         st.toast(f"{int(cantidad)} × {p['nombre']} (talla {talla}) agregado")
                         st.rerun()
 
 
-def vista_tienda(cfg, modo_admin=False):
+def vista_tienda(cfg, modo_admin=False, usuario=None):
+    cuentas = cuentas_habilitadas() and not modo_admin
     hero(cfg)
     if "carrito" not in st.session_state:
         st.session_state.carrito = {}
@@ -748,10 +1120,18 @@ def vista_tienda(cfg, modo_admin=False):
     n_prendas = sum(i["cantidad"] for i in carrito.values())
     if n_prendas:
         st.caption(f"Prendas en tu reserva: {n_prendas}. Revísala en la pestaña 'Mi reserva'.")
-    tab_cat, tab_res = st.tabs(["Catálogo", "Mi reserva"])
+    if cuentas:
+        tab_cat, tab_res, tab_hist = st.tabs(["Catálogo", "Mi reserva", "Mis pedidos"])
+        with tab_hist:
+            if usuario:
+                mostrar_historial_cuenta(usuario)
+            else:
+                st.info("Ingresa a Mi cuenta para consultar tus reservas y compras confirmadas.")
+    else:
+        tab_cat, tab_res = st.tabs(["Catálogo", "Mi reserva"])
 
     with tab_cat:
-        catalogo(cfg, modo_admin=modo_admin)
+        catalogo(cfg, modo_admin=modo_admin, usuario=usuario)
 
     with tab_res:
         if not carrito:
@@ -769,7 +1149,7 @@ def vista_tienda(cfg, modo_admin=False):
                     st.warning(f"Se quitó el código de descuento: {err}")
                     descuento = None
                 else:
-                    monto_desc = int(round(subtotal * descuento["porcentaje"] / 100))
+                    monto_desc = (subtotal * a_int(descuento["porcentaje"]) + 50) // 100 if usuario else int(round(subtotal * descuento["porcentaje"] / 100))
             total = subtotal - monto_desc
 
             izq, der = st.columns([2, 1], gap="large")
@@ -787,22 +1167,38 @@ def vista_tienda(cfg, modo_admin=False):
                         c_info.caption(f"Talla {it.get('talla') or 'única'}")
                         c_info.markdown(f"<span class='precio'>{money(it['precio'])}</span>", unsafe_allow_html=True)
                         tope = max(stock_actual.get(pid, 0), 1)       # el cliente nunca ve el stock
+                        if usuario:
+                            tope = min(tope, 999)
                         nueva = c_cant.number_input("Cantidad", min_value=1, max_value=tope, value=min(it["cantidad"], tope),
                                                     step=1, key=f"cq_{pid}_{it['cantidad']}", label_visibility="collapsed")
                         if int(nueva) != it["cantidad"]:
-                            it["cantidad"] = int(nueva)
+                            nuevo_carrito = dict(carrito)
+                            nuevo_carrito[pid] = {**it, "cantidad": int(nueva)}
+                            if usuario:
+                                guardar_carrito_cuenta(nuevo_carrito, usuario.id)
+                            else:
+                                st.session_state.carrito = nuevo_carrito
                             st.rerun()
                         if c_quitar.button("Quitar", key=f"del_{pid}"):
-                            del carrito[pid]
+                            nuevo_carrito = dict(carrito)
+                            del nuevo_carrito[pid]
+                            if usuario:
+                                guardar_carrito_cuenta(nuevo_carrito, usuario.id)
+                            else:
+                                st.session_state.carrito = nuevo_carrito
                             st.rerun()
 
                 st.markdown("### Tus datos")
-                nombre = st.text_input("Nombre y apellido *", key=f"res_nombre_{n}")
-                mail = st.text_input("Correo *", placeholder="tucorreo@ejemplo.com", key=f"res_mail_{n}",
-                                     help="Te enviaremos la boleta de tu reserva a este correo")
-                ig = st.text_input("Tu usuario de Instagram (opcional)", placeholder="@tuusuario", key=f"res_ig_{n}")
+                nombre = st.text_input("Nombre y apellido *", key=f"res_nombre_{n}", max_chars=150)
+                if usuario:
+                    mail = usuario.email
+                    st.caption("Correo verificado: " + mail)
+                else:
+                    mail = st.text_input("Correo *", placeholder="tucorreo@ejemplo.com", key=f"res_mail_{n}",
+                                         help="Te enviaremos la boleta de tu reserva a este correo")
+                ig = st.text_input("Tu usuario de Instagram (opcional)", placeholder="@tuusuario", key=f"res_ig_{n}", max_chars=100)
                 nota = st.text_area("Comentario (opcional)", placeholder="Ej: puedo retirar el sábado en la tarde",
-                                    key=f"res_nota_{n}")
+                                    key=f"res_nota_{n}", max_chars=1000)
 
             with der:
                 with st.container(border=True):
@@ -832,20 +1228,29 @@ def vista_tienda(cfg, modo_admin=False):
                                 st.session_state.codigo_descuento = d["codigo"]
                                 st.rerun()
                     st.divider()
-                    enviar = st.button("CONFIRMAR RESERVA", use_container_width=True, key=f"res_enviar_{n}")
+                    enviar = st.button("CONFIRMAR RESERVA", use_container_width=True, key=f"res_enviar_{n}",
+                                       disabled=cuentas and usuario is None)
+                    if cuentas and not usuario:
+                        st.info("Crea tu cuenta o inicia sesión arriba para confirmar y guardar tu reserva.")
                     st.caption("Reservas ahora y coordinamos para la entrega")
 
             if enviar:
-                if not nombre.strip():
-                    st.warning("Falta tu nombre y apellido.")
+                if cuentas and not usuario:
+                    st.warning("Debes ingresar a tu cuenta para reservar.")
+                elif len(nombre.strip()) < 2:
+                    st.warning("Escribe tu nombre y apellido.")
                 elif not correo_valido(mail):
                     st.warning("Escribe un correo válido: ahí te enviaremos la boleta de tu reserva.")
                 else:
                     try:
-                        ok, res = crear_reserva(nombre.strip(), normalizar_instagram(ig), mail.strip(), nota.strip(), carrito,
-                                                codigo=descuento["codigo"] if descuento else None)
+                        if usuario:
+                            ok, res = confirmar_reserva_cuenta(usuario, nombre.strip(), normalizar_instagram(ig),
+                                                               nota.strip(), carrito, descuento["codigo"] if descuento else None, total)
+                        else:
+                            ok, res = crear_reserva(nombre.strip(), normalizar_instagram(ig), mail.strip(), nota.strip(), carrito,
+                                                    codigo=descuento["codigo"] if descuento else None)
                     except Exception as e:
-                        ok, res = False, f"No se pudo registrar la reserva. Detalle técnico: {e}"
+                        ok, res = False, "No se pudo verificar el registro. Revisa tus pedidos antes de reintentar."
                     if ok:
                         texto = (cfg.get("mensaje_reserva") or "Reserva registrada.").replace("{nombre}", nombre.strip().split()[0])
                         if enviar_boleta_reserva(res):
@@ -876,7 +1281,15 @@ def mostrar_pagos(pagos):
         estado = "verificado" if pg.get("verificado") else "por verificar"
         st.write(f"{pg['metodo']} - {money(a_int(pg.get('monto')))} ({estado})")
         if pg.get("url"):
-            st.image(pg["url"], width=260)
+            try:
+                datos, mime = leer_comprobante(pg["url"])
+                imagen = base64.b64encode(datos).decode("ascii")
+                # No crear URL pública ni de Storage firmada. Mostrar solo dentro de la sesión admin.
+                components.html(f"<img alt='Comprobante de transferencia' src='data:{mime};base64,{imagen}' "
+                                "style='max-width:100%;max-height:340px;object-fit:contain'>",
+                                height=350, scrolling=True)
+            except Exception:
+                st.warning("Comprobante no disponible en almacenamiento privado. No se abrirán enlaces antiguos o públicos.")
 
 
 def admin_reservas():
@@ -948,7 +1361,7 @@ def admin_reservas():
                         st.warning("Sube la captura del comprobante de la transferencia.")
                     else:
                         try:
-                            url = subir_imagen(comp, "comprobantes") if metodo_p == "Transferencia" else None
+                            url = subir_comprobante(comp) if metodo_p == "Transferencia" else None
                             pagos.append({"metodo": metodo_p, "monto": a_int(monto_p), "url": url, "fecha": ahora(),
                                           "verificado": True, "origen": "admin"})
                             guardar_pagos(r["id"], pagos)
@@ -1082,7 +1495,7 @@ def admin_pos():
                 monto_desc = int(round(subtotal * descuento["porcentaje"] / 100))
                 total = subtotal - monto_desc
             try:
-                url = subir_imagen(comp, "comprobantes") if metodo == "Transferencia" else None
+                url = subir_comprobante(comp) if metodo == "Transferencia" else None
             except Exception as e:
                 st.error(f"No se pudo subir el comprobante. Detalle técnico: {e}")
                 return
@@ -1299,7 +1712,7 @@ def admin_inventario():
 
 def admin_clientes():
     st.title("Clientes")
-    st.caption("Aquí se guardan los clientes con todas sus compras y comprobantes.")
+    st.caption("Aquí se guardan los clientes con sus compras y comprobantes. Las cuentas verificadas se vinculan cuando se confirma una compra.")
     try:
         clientes = db.table("clientes").select("*").execute().data or []
     except Exception as e:
@@ -1311,7 +1724,7 @@ def admin_clientes():
         antiguas = db.table("reservas").select("id", count="exact").eq("estado", "vendida").execute().count or 0
         if antiguas and st.button(f"Importar clientes de {antiguas} reserva(s) ya vendida(s)"):
             for r in (db.table("reservas").select("*").eq("estado", "vendida").order("creado_en").execute().data or []):
-                registrar_cliente(r["cliente"], r.get("instagram"), r.get("email"), r["total"], fecha=r["creado_en"])
+                registrar_cliente(r["cliente"], r.get("instagram"), r.get("email"), r["total"], fecha=r["creado_en"], usuario_id=r.get("usuario_id"))
             st.session_state.flash = "Clientes importados"
             st.rerun()
         return
@@ -1344,6 +1757,7 @@ def admin_clientes():
         "Nombre": df["nombre"],
         "Instagram": df["instagram"].fillna("").map(lambda v: f"@{v}" if v else ""),
         "Correo": df["email"].fillna(""),
+        "Cuenta": df["usuario_id"].notna().map({True: "Vinculada", False: "Sin vincular"}) if "usuario_id" in df else "Sin vincular",
         "Compras": df["compras"],
         "Total gastado": df["total_gastado"].map(money),
         "Última compra": pd.to_datetime(df["ultima_compra"], utc=True, format="ISO8601").dt.tz_convert("America/Santiago").dt.strftime("%d-%m-%Y"),
@@ -1359,13 +1773,16 @@ def admin_clientes():
         with st.form(f"form_cliente_{c['id']}"):
             n = st.text_input("Nombre", c.get("nombre") or "")
             t = st.text_input("Instagram", c.get("instagram") or "")
-            e = st.text_input("Correo", c.get("email") or "")
+            e = st.text_input("Correo", c.get("email") or "", disabled=bool(c.get("usuario_id")))
+            if c.get("usuario_id"):
+                st.caption("Cuenta vinculada: el correo se verifica mediante el acceso del cliente.")
             ok = st.form_submit_button("Guardar datos", use_container_width=True)
         if ok:
             try:
                 db.table("clientes").update({
                     "nombre": n.strip() or "Sin nombre", "instagram": normalizar_instagram(t) or None,
-                    "clave": clave_cliente(t, n), "email": e.strip() or None,
+                    "clave": f"cuenta:{c['usuario_id']}" if c.get("usuario_id") else clave_cliente(t, n),
+                    "email": c.get("email") if c.get("usuario_id") else e.strip() or None,
                 }).eq("id", c["id"]).execute()
                 st.session_state.flash = "Datos del cliente actualizados"
                 st.rerun()
@@ -1870,10 +2287,13 @@ def pagina_publica():
         """,
         unsafe_allow_html=True,
     )
-    vista_tienda(cfg)
+    separar_contextos_tienda("publica")
+    usuario = panel_cuenta() if cuentas_habilitadas() else None
+    vista_tienda(cfg, usuario=usuario)
 
 
 def pagina_admin():
+    separar_contextos_tienda("admin")
     if not st.session_state.admin:
         st.title("Administración — SCENE ONE")
         st.caption("Acceso reservado al equipo autorizado.")
@@ -1882,6 +2302,9 @@ def pagina_admin():
             clave = st.text_input("Contraseña", type="password")
             entrar = st.form_submit_button("Entrar", use_container_width=True)
         if entrar:
+            if time.monotonic() < st.session_state.get("admin_reintento_en", 0):
+                st.warning("Demasiados intentos. Espera un momento antes de volver a ingresar.")
+                return
             adm = st.secrets.get("admin", {})
             correo_configurado = adm.get("email")
             try:
@@ -1891,8 +2314,14 @@ def pagina_admin():
                 return
             if correo_configurado and correo.strip() == correo_configurado and verificar_clave_admin(clave, cfg_login):
                 st.session_state.admin = True
+                st.session_state.pop("admin_intentos", None)
+                st.session_state.pop("admin_reintento_en", None)
                 st.rerun()
             else:
+                intentos = st.session_state.get("admin_intentos", 0) + 1
+                st.session_state.admin_intentos = intentos
+                if intentos >= 5:
+                    st.session_state.admin_reintento_en = time.monotonic() + min(300, 30 * (intentos - 4))
                 st.error("Correo o contraseña incorrectos")
         return
 
@@ -1904,6 +2333,7 @@ def pagina_admin():
         st.success("Sesión iniciada como Admin")
         if st.button("Cerrar sesión", use_container_width=True):
             st.session_state.admin = False
+            limpiar_sesion_cliente()
             st.rerun()
 
     if menu == "Tienda":

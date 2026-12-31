@@ -1,0 +1,58 @@
+name: DEV-004 security checks
+on:
+  push:
+    branches: [feature/customer-accounts]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  offline-security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and run offline tests
+        run: |
+          python3 -m py_compile app/APP.py
+          python3 -m unittest discover -s tests -p 'test_dev004_security.py' -v
+
+  sdk-preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install pinned application dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Verify actual SDK interfaces without connecting to production
+        run: |
+          python - <<'PY'
+          from importlib.metadata import version
+          from supabase import create_client
+          import streamlit as st
+          import pandas
+          # Dummy local URL and key. No API requests, SMTP or production secrets.
+          url = "http://127.0.0.1:54321"
+          key = "sb_publishable_" + "x" * 32
+          a, b = create_client(url, key), create_client(url, key)
+          assert a.auth is not b.auth
+          assert a.auth.get_session() is None
+          assert b.auth.get_session() is None
+          for method in ("get_user", "sign_in_with_otp", "verify_otp", "sign_out"):
+              assert callable(getattr(a.auth, method))
+          assert callable(a.table("carritos_clientes").select("items,actualizado_en").eq("usuario_id", "dummy").execute)
+          assert callable(a.storage.get_bucket)
+          assert callable(a.storage.from_("comprobantes").download)
+          assert callable(a.storage.from_("comprobantes").upload)
+          assert callable(st.navigation) and callable(st.fragment)
+          for name in ("supabase", "streamlit", "pandas"):
+              print(name, version(name))
+          print("SDK preflight passed; no live service requests performed.")
+          PY
