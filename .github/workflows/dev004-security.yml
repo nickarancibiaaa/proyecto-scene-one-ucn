@@ -1,0 +1,20 @@
+name: DEV-004 security checks
+on:
+  push:
+    branches: [feature/customer-accounts]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  offline-security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and run offline tests
+        run: |
+          python3 -m py_compile app/APP.py
+          python3 -m unittest discover -s tests -p 'test_dev004_security.py' -v
