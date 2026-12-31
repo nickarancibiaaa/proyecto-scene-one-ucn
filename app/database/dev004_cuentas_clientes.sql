@@ -30,12 +30,11 @@ CREATE POLICY historial_reservas_propias ON public.reservas FOR SELECT TO authen
 -- Server-only atomic checkout. The browser cannot call this function.
 CREATE FUNCTION public.crear_reserva_cuenta(
     p_usuario uuid, p_solicitud uuid, p_items jsonb, p_cliente text,
-    p_instagram text, p_nota text, p_codigo text, p_total integer
+    p_instagram text, p_nota text, p_codigo text, p_total integer, p_email text
 ) RETURNS jsonb
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = ''
 AS $$
 DECLARE
-    v_email text;
     v_guardado jsonb;
     v_items jsonb := '[]'::jsonb;
     v_subtotal bigint := 0;
@@ -51,9 +50,9 @@ BEGIN
     SELECT * INTO v_res FROM public.reservas WHERE solicitud_id = p_solicitud AND usuario_id = p_usuario;
     IF FOUND THEN RETURN pg_catalog.to_jsonb(v_res); END IF;
 
-    SELECT email INTO v_email FROM auth.users
-      WHERE id = p_usuario AND email_confirmed_at IS NOT NULL AND NOT is_anonymous;
-    IF v_email IS NULL THEN RAISE EXCEPTION 'ACCOUNT_REQUIRED'; END IF;
+    -- The trusted server supplies the verified email from Auth.get_user(), never from the form.
+    IF p_usuario IS NULL OR p_email IS NULL OR length(p_email) NOT BETWEEN 3 AND 254
+      THEN RAISE EXCEPTION 'ACCOUNT_REQUIRED'; END IF;
     IF p_solicitud IS NULL OR p_cliente IS NULL OR length(btrim(p_cliente)) NOT BETWEEN 2 AND 150
       OR length(coalesce(p_instagram,'')) > 100 OR length(coalesce(p_nota,'')) > 1000
       OR p_total IS NULL OR p_total < 0 THEN RAISE EXCEPTION 'INVALID_ORDER'; END IF;
@@ -89,7 +88,7 @@ BEGIN
 
     INSERT INTO public.reservas(usuario_id, solicitud_id, cliente, instagram, email, nota,
         items, estado, total, subtotal, descuento_codigo, descuento_pct, descuento_monto)
-    VALUES(p_usuario, p_solicitud, btrim(p_cliente), nullif(p_instagram,''), v_email, nullif(p_nota,''),
+    VALUES(p_usuario, p_solicitud, btrim(p_cliente), nullif(p_instagram,''), p_email, nullif(p_nota,''),
         v_items, 'pendiente', p_total, v_subtotal::integer, v_desc.codigo, v_desc.porcentaje, v_monto)
     RETURNING * INTO v_res;
 
@@ -103,6 +102,6 @@ BEGIN
     RETURN pg_catalog.to_jsonb(v_res);
 END;
 $$;
-REVOKE ALL ON FUNCTION public.crear_reserva_cuenta(uuid,uuid,jsonb,text,text,text,text,integer) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.crear_reserva_cuenta(uuid,uuid,jsonb,text,text,text,text,integer) TO service_role;
+REVOKE ALL ON FUNCTION public.crear_reserva_cuenta(uuid,uuid,jsonb,text,text,text,text,integer,text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.crear_reserva_cuenta(uuid,uuid,jsonb,text,text,text,text,integer,text) TO service_role;
 COMMIT;
