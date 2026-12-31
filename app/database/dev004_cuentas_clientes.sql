@@ -4,6 +4,14 @@ BEGIN;
 ALTER TABLE public.reservas ADD COLUMN usuario_id uuid REFERENCES auth.users(id) ON DELETE SET NULL;
 ALTER TABLE public.reservas ADD COLUMN solicitud_id uuid UNIQUE;
 CREATE INDEX reservas_usuario_fecha_idx ON public.reservas(usuario_id, creado_en DESC);
+ALTER TABLE public.clientes ADD COLUMN usuario_id uuid REFERENCES auth.users(id) ON DELETE SET NULL;
+CREATE UNIQUE INDEX clientes_usuario_unico_idx ON public.clientes(usuario_id) WHERE usuario_id IS NOT NULL;
+ALTER TABLE public.compras ADD COLUMN usuario_id uuid REFERENCES auth.users(id) ON DELETE SET NULL;
+CREATE INDEX compras_usuario_fecha_idx ON public.compras(usuario_id, creado_en DESC);
+GRANT SELECT (id, usuario_id, reserva_id, items, total, creado_en) ON public.compras TO authenticated;
+CREATE POLICY historial_compras_propias ON public.compras FOR SELECT TO authenticated
+    USING ((SELECT auth.uid()) = usuario_id AND (SELECT auth.jwt()->>'is_anonymous') IS DISTINCT FROM 'true');
+
 
 CREATE TABLE public.carritos_clientes (
     usuario_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
