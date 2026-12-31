@@ -2,6 +2,7 @@
 SCENE ONE - Tienda de reservas + Panel de gestión (Streamlit + Supabase)
 Ejecutar con:  streamlit run app.py
 """
+import os
 import re
 import hashlib
 import hmac
@@ -676,8 +677,201 @@ def hero(cfg):
     st.markdown(html, unsafe_allow_html=True)
 
 
+# ----------------------------------------------------------------------
+# DEV-004: CUENTAS DE CLIENTES (separadas de la sesión administrativa)
+# ----------------------------------------------------------------------
+def cuentas_habilitadas():
+    return os.environ.get("SCENE_ONE_ACCOUNTS_ENABLED", "").lower() == "true"
+
+
+def cliente_auth():
+    # Nunca usar el cliente global privilegiado para autenticar clientes.
+    # Una instancia y sus tokens viven únicamente en la sesión de Streamlit.
+    if "cliente_auth" not in st.session_state:
+        key = os.environ.get("SUPABASE_AUTH_KEY", "")
+        if not key.startswith("sb_publishable_"):
+            st.error("El acceso a cuentas todavía no está disponible.")
+            st.stop()
+        st.session_state.cliente_auth = create_client(st.secrets["SUPABASE_URL"], key)
+    return st.session_state.cliente_auth
+
+
+def usuario_verificado():
+    auth = cliente_auth().auth
+    if auth.get_session() is None:
+        return None
+    # get_user verifica el token en el servidor de Auth; no confiar en datos del formulario.
+    usuario = auth.get_user().user
+    if not usuario or not usuario.email or not usuario.email_confirmed_at or getattr(usuario, "is_anonymous", False):
+        return None
+    return usuario
+
+
+def limpiar_sesion_cliente():
+    for k in list(st.session_state.keys()):
+        if k in {"cliente_auth", "carrito", "carrito_usuario", "ultima_reserva",
+                 "reserva_ok", "codigo_descuento", "solicitud_cuenta", "cuenta_correo_pendiente", "res_n"} or k.startswith(
+                     ("res_nombre_", "res_mail_", "res_ig_", "res_nota_", "cq_", "cod_in_")):
+            st.session_state.pop(k, None)
+
+
+def cantidades_carrito(carrito):
+    return {str(pid): int(it["cantidad"]) for pid, it in carrito.items() if int(it["cantidad"]) > 0}
+
+
+def reconstruir_carrito(cantidades):
+    # Los precios, nombres y disponibilidad provienen siempre de productos reales.
+    productos = {str(p["id"]): p for p in listar_productos(True)}
+    carrito = {}
+    for pid, cantidad in cantidades.items():
+        p = productos.get(str(pid))
+        if not p or not isinstance(cantidad, int) or isinstance(cantidad, bool):
+            continue
+        cantidad = min(cantidad, a_int(p["stock"]), 999)
+        if cantidad > 0 and len(carrito) < 50:
+            carrito[p["id"]] = {"id": p["id"], "nombre": p["nombre"], "talla": p.get("talla"),
+                                 "precio": p["precio"], "cantidad": cantidad, "imagen_url": p.get("imagen_url")}
+    return carrito
+
+
+def guardar_carrito_cuenta(carrito, usuario_id):
+    usuario = usuario_verificado()
+    if not usuario or str(usuario.id) != str(usuario_id):
+        st.error("Tu sesión expiró. Ingresa nuevamente a Mi cuenta.")
+        st.stop()
+    try:
+        cliente_auth().table("carritos_clientes").upsert({
+            "usuario_id": str(usuario.id), "items": cantidades_carrito(carrito), "actualizado_en": ahora()
+        }).execute()
+    except Exception:
+        st.error("No se pudo guardar el carrito. Intenta nuevamente.")
+        st.stop()
+    st.session_state.carrito = carrito
+    st.session_state.pop("solicitud_cuenta", None)
+
+
+def cargar_carrito_cuenta(usuario):
+    uid = str(usuario.id)
+    anterior = st.session_state.get("carrito_usuario")
+    try:
+        filas = cliente_auth().table("carritos_clientes").select("items").eq("usuario_id", uid).limit(1).execute().data
+        guardado = (filas[0].get("items") or {}) if filas else {}
+        if not isinstance(guardado, dict):
+            guardado = {}
+        cantidades = dict(guardado)
+        # Un carrito temporal del mismo navegador se incorpora sin duplicar cantidades.
+        if anterior is None:
+            for pid, cantidad in cantidades_carrito(st.session_state.get("carrito", {})).items():
+                previo = cantidades.get(pid, 0)
+                cantidades[pid] = max(previo if isinstance(previo, int) else 0, cantidad)
+        carrito = reconstruir_carrito(cantidades)
+        if not filas or cantidades_carrito(carrito) != guardado:
+            guardar_carrito_cuenta(carrito, uid)
+        st.session_state.carrito = carrito
+        st.session_state.carrito_usuario = uid
+    except Exception:
+        st.error("No se pudo recuperar tu carrito. No se ha reemplazado por un carrito vacío.")
+        st.stop()
+
+
+def panel_cuenta():
+    try:
+        usuario = usuario_verificado()
+    except Exception:
+        st.error("No se pudo verificar tu sesión. Recarga e inténtalo nuevamente.")
+        st.stop()
+    if usuario:
+        cargar_carrito_cuenta(usuario)
+        with st.expander("Mi cuenta · " + usuario.email):
+            if st.button("Cerrar sesión de cliente", key="cuenta_salir"):
+                try:
+                    cliente_auth().auth.sign_out()
+                except Exception:
+                    st.warning("No se pudo cerrar la sesión remota; se cerrará la sesión de este navegador.")
+                limpiar_sesion_cliente()
+                st.rerun()
+        return usuario
+
+    if st.session_state.get("carrito_usuario"):
+        limpiar_sesion_cliente()
+    with st.expander("Mi cuenta · Crear cuenta / Iniciar sesión"):
+        st.caption("Te enviaremos un código de acceso al correo. La primera verificación crea tu cuenta.")
+        with st.form("cuenta_enviar_codigo"):
+            correo = st.text_input("Correo electrónico", key="cuenta_correo")
+            enviar_codigo = st.form_submit_button("Enviar código")
+        if enviar_codigo:
+            if not correo_valido(correo.strip()):
+                st.warning("Escribe un correo válido.")
+            else:
+                try:
+                    cliente_auth().auth.sign_in_with_otp({
+                        "email": correo.strip(), "options": {"should_create_user": True}
+                    })
+                    st.session_state.cuenta_correo_pendiente = correo.strip()
+                    st.success("Revisa tu correo e ingresa el código.")
+                except Exception:
+                    st.error("No se pudo enviar el código. Inténtalo más tarde.")
+        pendiente = st.session_state.get("cuenta_correo_pendiente")
+        if pendiente:
+            st.caption("Código enviado a " + pendiente)
+            with st.form("cuenta_verificar_codigo", clear_on_submit=True):
+                token = st.text_input("Código de acceso", type="password", max_chars=10)
+                verificar = st.form_submit_button("Verificar e ingresar")
+            if verificar:
+                try:
+                    cliente_auth().auth.verify_otp({"email": pendiente, "token": token.strip(), "type": "email"})
+                    if not usuario_verificado():
+                        raise RuntimeError("Cuenta no verificada")
+                    st.session_state.pop("cuenta_correo_pendiente", None)
+                    st.rerun()
+                except Exception:
+                    st.error("Código incorrecto o vencido. Solicita uno nuevo.")
+    return None
+
+
+def mostrar_historial_cuenta(usuario):
+    try:
+        # RLS y permisos por columna impiden leer reservas de otras cuentas o comprobantes internos.
+        filas = cliente_auth().table("reservas").select("id,items,total,estado,creado_en").eq(
+            "usuario_id", str(usuario.id)).order("creado_en", desc=True).limit(100).execute().data or []
+    except Exception:
+        st.error("No se pudo consultar el historial.")
+        return
+    if not filas:
+        st.info("Todavía no tienes reservas vinculadas a esta cuenta.")
+    estados = {"pendiente": "Pendiente de coordinación", "vendida": "Venta confirmada", "cancelada": "Cancelada"}
+    for r in filas:
+        with st.expander(f"Reserva N° {r['id']:06d} · {estados.get(r['estado'], 'Estado por confirmar')}"):
+            st.caption(str(r.get("creado_en") or "")[:10])
+            for it in r.get("items") or []:
+                st.write(f"{it['cantidad']} × {it['nombre']} · Talla {it.get('talla') or 'única'}")
+            st.write("Total de la reserva: " + money(r["total"]))
+    if len(filas) == 100:
+        st.caption("Se muestran las 100 reservas más recientes.")
+
+
+def confirmar_reserva_cuenta(usuario, nombre, instagram, nota, carrito, codigo, total):
+    try:
+        vigente = usuario_verificado()
+        if not vigente or str(vigente.id) != str(usuario.id):
+            return False, "Tu sesión expiró. Ingresa nuevamente."
+        solicitud = st.session_state.setdefault("solicitud_cuenta", str(uuid.uuid4()))
+        resultado = db.rpc("crear_reserva_cuenta", {
+            "p_usuario": str(vigente.id), "p_solicitud": solicitud,
+            "p_items": cantidades_carrito(carrito), "p_cliente": nombre,
+            "p_instagram": instagram or "", "p_nota": nota or "", "p_codigo": codigo or "",
+            "p_total": int(total), "p_email": vigente.email
+        }).execute().data
+        if not isinstance(resultado, dict) or "id" not in resultado:
+            return False, "No pudimos verificar el resultado. Revisa tu historial antes de volver a intentar."
+        st.session_state.pop("solicitud_cuenta", None)
+        return True, resultado
+    except Exception:
+        return False, "No se pudo confirmar la reserva. Revisa tu historial, stock y precios antes de volver a intentar."
+
+
 @st.fragment(run_every="15s")
-def catalogo(cfg, modo_admin=False):
+def catalogo(cfg, modo_admin=False, usuario=None):
     """Catálogo: se vuelve a leer de la base de datos cada 15 segundos, así lo que se cambia
     en Inventario (productos nuevos, precios, stock, fotos) aparece solo, sin recargar la página."""
     carrito = st.session_state.carrito
@@ -729,14 +923,20 @@ def catalogo(cfg, modo_admin=False):
                     cantidad = st.number_input("Cantidad", min_value=1, max_value=disponible, value=1, step=1,
                                                key=f"cant_{p['id']}_{disponible}")
                     if st.button("Agregar a mi reserva", key=f"add_{p['id']}", use_container_width=True):
-                        carrito[p["id"]] = {"id": p["id"], "nombre": p["nombre"], "talla": p.get("talla"),
-                                            "precio": p["precio"], "cantidad": ya + int(cantidad),
-                                            "imagen_url": p.get("imagen_url") or foto}
+                        nuevo_carrito = dict(carrito)
+                        nuevo_carrito[p["id"]] = {"id": p["id"], "nombre": p["nombre"], "talla": p.get("talla"),
+                                                  "precio": p["precio"], "cantidad": ya + int(cantidad),
+                                                  "imagen_url": p.get("imagen_url") or foto}
+                        if usuario:
+                            guardar_carrito_cuenta(nuevo_carrito, usuario.id)
+                        else:
+                            st.session_state.carrito = nuevo_carrito
                         st.toast(f"{int(cantidad)} × {p['nombre']} (talla {talla}) agregado")
                         st.rerun()
 
 
-def vista_tienda(cfg, modo_admin=False):
+def vista_tienda(cfg, modo_admin=False, usuario=None):
+    cuentas = cuentas_habilitadas() and not modo_admin
     hero(cfg)
     if "carrito" not in st.session_state:
         st.session_state.carrito = {}
@@ -748,10 +948,18 @@ def vista_tienda(cfg, modo_admin=False):
     n_prendas = sum(i["cantidad"] for i in carrito.values())
     if n_prendas:
         st.caption(f"Prendas en tu reserva: {n_prendas}. Revísala en la pestaña 'Mi reserva'.")
-    tab_cat, tab_res = st.tabs(["Catálogo", "Mi reserva"])
+    if cuentas:
+        tab_cat, tab_res, tab_hist = st.tabs(["Catálogo", "Mi reserva", "Mis pedidos"])
+        with tab_hist:
+            if usuario:
+                mostrar_historial_cuenta(usuario)
+            else:
+                st.info("Ingresa a Mi cuenta para consultar tus reservas y compras confirmadas.")
+    else:
+        tab_cat, tab_res = st.tabs(["Catálogo", "Mi reserva"])
 
     with tab_cat:
-        catalogo(cfg, modo_admin=modo_admin)
+        catalogo(cfg, modo_admin=modo_admin, usuario=usuario)
 
     with tab_res:
         if not carrito:
@@ -769,7 +977,7 @@ def vista_tienda(cfg, modo_admin=False):
                     st.warning(f"Se quitó el código de descuento: {err}")
                     descuento = None
                 else:
-                    monto_desc = int(round(subtotal * descuento["porcentaje"] / 100))
+                    monto_desc = (subtotal * a_int(descuento["porcentaje"]) + 50) // 100 if usuario else int(round(subtotal * descuento["porcentaje"] / 100))
             total = subtotal - monto_desc
 
             izq, der = st.columns([2, 1], gap="large")
@@ -790,16 +998,30 @@ def vista_tienda(cfg, modo_admin=False):
                         nueva = c_cant.number_input("Cantidad", min_value=1, max_value=tope, value=min(it["cantidad"], tope),
                                                     step=1, key=f"cq_{pid}_{it['cantidad']}", label_visibility="collapsed")
                         if int(nueva) != it["cantidad"]:
-                            it["cantidad"] = int(nueva)
+                            nuevo_carrito = dict(carrito)
+                            nuevo_carrito[pid] = {**it, "cantidad": int(nueva)}
+                            if usuario:
+                                guardar_carrito_cuenta(nuevo_carrito, usuario.id)
+                            else:
+                                st.session_state.carrito = nuevo_carrito
                             st.rerun()
                         if c_quitar.button("Quitar", key=f"del_{pid}"):
-                            del carrito[pid]
+                            nuevo_carrito = dict(carrito)
+                            del nuevo_carrito[pid]
+                            if usuario:
+                                guardar_carrito_cuenta(nuevo_carrito, usuario.id)
+                            else:
+                                st.session_state.carrito = nuevo_carrito
                             st.rerun()
 
                 st.markdown("### Tus datos")
                 nombre = st.text_input("Nombre y apellido *", key=f"res_nombre_{n}")
-                mail = st.text_input("Correo *", placeholder="tucorreo@ejemplo.com", key=f"res_mail_{n}",
-                                     help="Te enviaremos la boleta de tu reserva a este correo")
+                if usuario:
+                    mail = usuario.email
+                    st.caption("Correo verificado: " + mail)
+                else:
+                    mail = st.text_input("Correo *", placeholder="tucorreo@ejemplo.com", key=f"res_mail_{n}",
+                                         help="Te enviaremos la boleta de tu reserva a este correo")
                 ig = st.text_input("Tu usuario de Instagram (opcional)", placeholder="@tuusuario", key=f"res_ig_{n}")
                 nota = st.text_area("Comentario (opcional)", placeholder="Ej: puedo retirar el sábado en la tarde",
                                     key=f"res_nota_{n}")
@@ -832,18 +1054,27 @@ def vista_tienda(cfg, modo_admin=False):
                                 st.session_state.codigo_descuento = d["codigo"]
                                 st.rerun()
                     st.divider()
-                    enviar = st.button("CONFIRMAR RESERVA", use_container_width=True, key=f"res_enviar_{n}")
+                    enviar = st.button("CONFIRMAR RESERVA", use_container_width=True, key=f"res_enviar_{n}",
+                                       disabled=cuentas and usuario is None)
+                    if cuentas and not usuario:
+                        st.info("Crea tu cuenta o inicia sesión arriba para confirmar y guardar tu reserva.")
                     st.caption("Reservas ahora y coordinamos para la entrega")
 
             if enviar:
-                if not nombre.strip():
+                if cuentas and not usuario:
+                    st.warning("Debes ingresar a tu cuenta para reservar.")
+                elif not nombre.strip():
                     st.warning("Falta tu nombre y apellido.")
                 elif not correo_valido(mail):
                     st.warning("Escribe un correo válido: ahí te enviaremos la boleta de tu reserva.")
                 else:
                     try:
-                        ok, res = crear_reserva(nombre.strip(), normalizar_instagram(ig), mail.strip(), nota.strip(), carrito,
-                                                codigo=descuento["codigo"] if descuento else None)
+                        if usuario:
+                            ok, res = confirmar_reserva_cuenta(usuario, nombre.strip(), normalizar_instagram(ig),
+                                                               nota.strip(), carrito, descuento["codigo"] if descuento else None, total)
+                        else:
+                            ok, res = crear_reserva(nombre.strip(), normalizar_instagram(ig), mail.strip(), nota.strip(), carrito,
+                                                    codigo=descuento["codigo"] if descuento else None)
                     except Exception as e:
                         ok, res = False, f"No se pudo registrar la reserva. Detalle técnico: {e}"
                     if ok:
@@ -1870,7 +2101,8 @@ def pagina_publica():
         """,
         unsafe_allow_html=True,
     )
-    vista_tienda(cfg)
+    usuario = panel_cuenta() if cuentas_habilitadas() else None
+    vista_tienda(cfg, usuario=usuario)
 
 
 def pagina_admin():
