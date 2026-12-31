@@ -255,28 +255,36 @@ def ahora():
     return pd.Timestamp.now(tz="UTC").isoformat()
 
 
-def registrar_cliente(nombre, instagram, email, total, fecha=None):
+def registrar_cliente(nombre, instagram, email, total, fecha=None, usuario_id=None):
     """Crea o actualiza al cliente (acumula compras y total gastado). Devuelve su id."""
     ig = normalizar_instagram(instagram)
-    clave = clave_cliente(ig, nombre)
+    clave = f"cuenta:{usuario_id}" if usuario_id else clave_cliente(ig, nombre)
     fecha = fecha or ahora()
-    existente = db.table("clientes").select("*").eq("clave", clave).limit(1).execute().data
+    consulta = db.table("clientes").select("*")
+    if usuario_id:
+        consulta = consulta.eq("usuario_id", usuario_id)
+    else:
+        consulta = consulta.eq("clave", clave)
+    existente = consulta.limit(1).execute().data
     if existente:
         c = existente[0]
         db.table("clientes").update({
             "nombre": c.get("nombre") or nombre or "Sin nombre",
             "instagram": c.get("instagram") or ig or None,
-            "email": c.get("email") or email or None,
+            "email": (email if usuario_id else c.get("email") or email) or None,
             "compras": a_int(c.get("compras")) + 1,
             "total_gastado": a_int(c.get("total_gastado")) + a_int(total),
             "ultima_compra": fecha,
         }).eq("id", c["id"]).execute()
         return c["id"]
-    nuevo = db.table("clientes").insert({
+    datos_cliente = {
         "nombre": nombre or "Sin nombre", "instagram": ig or None, "clave": clave,
         "email": email or None, "compras": 1, "total_gastado": a_int(total),
         "primera_compra": fecha, "ultima_compra": fecha,
-    }).execute().data
+    }
+    if usuario_id:
+        datos_cliente["usuario_id"] = usuario_id
+    nuevo = db.table("clientes").insert(datos_cliente).execute().data
     return nuevo[0]["id"]
 
 
@@ -287,7 +295,7 @@ def metodo_resumen(pagos):
     return metodos.pop() if len(metodos) == 1 else "Mixto"
 
 
-def finalizar_compra(items, cliente, instagram, email, nota, pagos, origen, reserva_id=None, descontar_stock=True, descuento=None):
+def finalizar_compra(items, cliente, instagram, email, nota, pagos, origen, reserva_id=None, descontar_stock=True, descuento=None, usuario_id=None):
     """Crea la compra con sus pagos y comprobantes, las ventas por prenda y actualiza al cliente.
     Devuelve (compra, mensaje_de_error)."""
     subtotal = sum(a_int(i["precio"]) * a_int(i["cantidad"]) for i in items)
@@ -301,12 +309,14 @@ def finalizar_compra(items, cliente, instagram, email, nota, pagos, origen, rese
                 actuales[it["id"]] = r[0]["stock"] if r else 0
                 if actuales[it["id"]] < it["cantidad"]:
                     return None, f"No hay stock suficiente de {it['nombre']}."
-        cliente_id = registrar_cliente(cliente, instagram, email, total)
+        cliente_id = registrar_cliente(cliente, instagram, email, total, usuario_id=usuario_id)
         datos = {
             "cliente_id": cliente_id, "cliente": cliente, "instagram": normalizar_instagram(instagram) or None,
             "email": email or None, "nota": nota or None, "items": items, "total": total,
             "pagos": pagos, "origen": origen, "reserva_id": reserva_id,
         }
+        if usuario_id:
+            datos["usuario_id"] = usuario_id
         if monto_desc:
             datos.update({"subtotal": subtotal, "descuento_codigo": descuento.get("codigo"),
                           "descuento_pct": a_int(descuento.get("pct")), "descuento_monto": monto_desc})
@@ -380,7 +390,8 @@ def concretar_reserva(reserva, pagos):
     compra, err = finalizar_compra(reserva["items"], reserva["cliente"], reserva.get("instagram"), reserva.get("email"),
                                    reserva.get("nota"), pagos, "reserva", reserva["id"], descontar_stock=False,
                                    descuento=({"codigo": reserva.get("descuento_codigo"), "pct": reserva.get("descuento_pct"),
-                                               "monto": reserva.get("descuento_monto")} if a_int(reserva.get("descuento_monto")) else None))
+                                               "monto": reserva.get("descuento_monto")} if a_int(reserva.get("descuento_monto")) else None),
+                                   usuario_id=reserva.get("usuario_id"))
     if err:
         return None, err
     db.table("reservas").update({"estado": "vendida", "pagos": pagos}).eq("id", reserva["id"]).execute()
@@ -735,7 +746,10 @@ def reconstruir_carrito(cantidades):
 
 
 def guardar_carrito_cuenta(carrito, usuario_id):
-    usuario = usuario_verificado()
+    try:
+        usuario = usuario_verificado()
+    except Exception:
+        usuario = None
     if not usuario or str(usuario.id) != str(usuario_id):
         st.error("Tu sesión expiró. Ingresa nuevamente a Mi cuenta.")
         st.stop()
@@ -759,12 +773,18 @@ def cargar_carrito_cuenta(usuario):
         if not isinstance(guardado, dict):
             guardado = {}
         cantidades = dict(guardado)
-        # Un carrito temporal del mismo navegador se incorpora sin duplicar cantidades.
+        # Solo incorporar una cesta temporal; nunca copiar la de otra cuenta.
+        if anterior is not None and anterior != uid:
+            for k in list(st.session_state.keys()):
+                if k in {"ultima_reserva", "reserva_ok", "codigo_descuento", "solicitud_cuenta"} or k.startswith(("res_nombre_", "res_mail_", "res_ig_", "res_nota_")):
+                    st.session_state.pop(k, None)
         if anterior is None:
             for pid, cantidad in cantidades_carrito(st.session_state.get("carrito", {})).items():
                 previo = cantidades.get(pid, 0)
                 cantidades[pid] = max(previo if isinstance(previo, int) else 0, cantidad)
         carrito = reconstruir_carrito(cantidades)
+        if cantidades_carrito(carrito) != cantidades:
+            st.info("Ajustamos tu carrito según las prendas y cantidades disponibles.")
         if not filas or cantidades_carrito(carrito) != guardado:
             guardar_carrito_cuenta(carrito, uid)
         st.session_state.carrito = carrito
@@ -795,7 +815,7 @@ def panel_cuenta():
     if st.session_state.get("carrito_usuario"):
         limpiar_sesion_cliente()
     with st.expander("Mi cuenta · Crear cuenta / Iniciar sesión"):
-        st.caption("Te enviaremos un código de acceso al correo. La primera verificación crea tu cuenta.")
+        st.caption("Te enviaremos un código de acceso al correo. La primera verificación activa tu cuenta.")
         with st.form("cuenta_enviar_codigo"):
             correo = st.text_input("Correo electrónico", key="cuenta_correo")
             enviar_codigo = st.form_submit_button("Enviar código")
@@ -834,9 +854,12 @@ def mostrar_historial_cuenta(usuario):
         # RLS y permisos por columna impiden leer reservas de otras cuentas o comprobantes internos.
         filas = cliente_auth().table("reservas").select("id,items,total,estado,creado_en").eq(
             "usuario_id", str(usuario.id)).order("creado_en", desc=True).limit(100).execute().data or []
+        compras = cliente_auth().table("compras").select("id,reserva_id,items,total,creado_en").eq(
+            "usuario_id", str(usuario.id)).order("creado_en", desc=True).limit(100).execute().data or []
     except Exception:
         st.error("No se pudo consultar el historial.")
         return
+    st.subheader("Reservas")
     if not filas:
         st.info("Todavía no tienes reservas vinculadas a esta cuenta.")
     estados = {"pendiente": "Pendiente de coordinación", "vendida": "Venta confirmada", "cancelada": "Cancelada"}
@@ -848,6 +871,18 @@ def mostrar_historial_cuenta(usuario):
             st.write("Total de la reserva: " + money(r["total"]))
     if len(filas) == 100:
         st.caption("Se muestran las 100 reservas más recientes.")
+    st.subheader("Compras confirmadas")
+    if not compras:
+        st.caption("Aún no tienes compras confirmadas vinculadas a tu cuenta.")
+    for compra in compras:
+        with st.expander(f"Compra N° {compra['id']:06d} · {money(compra['total'])}"):
+            st.caption(str(compra.get("creado_en") or "")[:10])
+            if compra.get("reserva_id"):
+                st.caption(f"Reserva asociada N° {compra['reserva_id']:06d}")
+            for it in compra.get("items") or []:
+                st.write(f"{it['cantidad']} × {it['nombre']} · Talla {it.get('talla') or 'única'}")
+    if len(compras) == 100:
+        st.caption("Se muestran las 100 compras más recientes.")
 
 
 def confirmar_reserva_cuenta(usuario, nombre, instagram, nota, carrito, codigo, total):
@@ -1542,7 +1577,7 @@ def admin_clientes():
         antiguas = db.table("reservas").select("id", count="exact").eq("estado", "vendida").execute().count or 0
         if antiguas and st.button(f"Importar clientes de {antiguas} reserva(s) ya vendida(s)"):
             for r in (db.table("reservas").select("*").eq("estado", "vendida").order("creado_en").execute().data or []):
-                registrar_cliente(r["cliente"], r.get("instagram"), r.get("email"), r["total"], fecha=r["creado_en"])
+                registrar_cliente(r["cliente"], r.get("instagram"), r.get("email"), r["total"], fecha=r["creado_en"], usuario_id=r.get("usuario_id"))
             st.session_state.flash = "Clientes importados"
             st.rerun()
         return
@@ -1590,13 +1625,16 @@ def admin_clientes():
         with st.form(f"form_cliente_{c['id']}"):
             n = st.text_input("Nombre", c.get("nombre") or "")
             t = st.text_input("Instagram", c.get("instagram") or "")
-            e = st.text_input("Correo", c.get("email") or "")
+            e = st.text_input("Correo", c.get("email") or "", disabled=bool(c.get("usuario_id")))
+            if c.get("usuario_id"):
+                st.caption("Cuenta vinculada: el correo se verifica mediante el acceso del cliente.")
             ok = st.form_submit_button("Guardar datos", use_container_width=True)
         if ok:
             try:
                 db.table("clientes").update({
                     "nombre": n.strip() or "Sin nombre", "instagram": normalizar_instagram(t) or None,
-                    "clave": clave_cliente(t, n), "email": e.strip() or None,
+                    "clave": f"cuenta:{c['usuario_id']}" if c.get("usuario_id") else clave_cliente(t, n),
+                    "email": c.get("email") if c.get("usuario_id") else e.strip() or None,
                 }).eq("id", c["id"]).execute()
                 st.session_state.flash = "Datos del cliente actualizados"
                 st.rerun()
