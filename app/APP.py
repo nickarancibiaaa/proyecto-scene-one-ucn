@@ -900,6 +900,10 @@ def cargar_carrito_cuenta(usuario):
     st.session_state.carrito = carrito
 
 
+def codigo_otp_valido(token):
+    return isinstance(token, str) and re.fullmatch(r"[0-9]{8}", token.strip()) is not None
+
+
 def panel_cuenta():
     aviso = st.session_state.pop("cuenta_aviso", None)
     if aviso:
@@ -956,11 +960,11 @@ def panel_cuenta():
         if pendiente:
             st.caption("Código solicitado para " + pendiente)
             with st.form("cuenta_verificar_codigo", clear_on_submit=True):
-                token = st.text_input("Código de acceso (6 dígitos)", type="password", max_chars=6)
+                token = st.text_input("Código de acceso (8 dígitos)", type="password", max_chars=8)
                 verificar = st.form_submit_button("Verificar e ingresar")
             if verificar:
-                if not re.fullmatch(r"[0-9]{6}", token.strip()):
-                    st.warning("Introduce los seis dígitos del código recibido.")
+                if not codigo_otp_valido(token):
+                    st.warning("Introduce los ocho dígitos del código recibido.")
                 else:
                     try:
                         cliente_auth().auth.verify_otp({"email": pendiente, "token": token.strip(), "type": "email"})
