@@ -13,7 +13,7 @@ compile(tree, str(source), "exec")
 names = {"cuentas_habilitadas", "correo_beta_autorizado", "cantidades_validas",
          "combinar_carritos", "formato_comprobante", "bucket_privado_comprobantes",
          "leer_comprobante", "subir_imagen", "subir_comprobante",
-         "limpiar_sesion_cliente", "separar_contextos_tienda", "usuario_verificado"}
+         "limpiar_sesion_cliente", "separar_contextos_tienda", "usuario_verificado", "codigo_otp_valido"}
 scope = {"os": os, "re": re, "LIMITE_COMPROBANTE": 5*1024*1024,
          "BUCKET_COMPROBANTES": "comprobantes"}
 nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
@@ -31,6 +31,12 @@ class SecurityTests(unittest.TestCase):
             self.assertTrue(scope["correo_beta_autorizado"]("a@EXAMPLE.invalid"))
             self.assertFalse(scope["correo_beta_autorizado"]("a@example.invalid.evil"))
             self.assertFalse(scope["correo_beta_autorizado"](""))
+
+    def test_otp_requires_eight_ascii_digits(self):
+        fn = scope["codigo_otp_valido"]
+        self.assertTrue(fn("01234567"))
+        for token in ["123456", "123456789", "1234abcd", "１２３４５６７８", None]:
+            self.assertFalse(fn(token))
 
     def test_cart_boundaries(self):
         fn = scope["cantidades_validas"]
