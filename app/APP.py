@@ -3,6 +3,8 @@ SCENE ONE - Tienda de reservas + Panel de gestión (Streamlit + Supabase)
 Ejecutar con:  streamlit run app.py
 """
 import os
+import base64
+import time
 import re
 import hashlib
 import hmac
@@ -174,10 +176,56 @@ def renombrar_opcion(tipo, viejo, nuevo):
 
 
 def subir_imagen(archivo, carpeta="productos"):
+    if carpeta not in {"productos", "logos", "banners"}:
+        raise ValueError("Carpeta pública no permitida")
     ext = archivo.name.split(".")[-1].lower()
     ruta = f"{carpeta}/{uuid.uuid4().hex}.{ext}"
     db.storage.from_("imagenes").upload(ruta, archivo.getvalue(), {"content-type": archivo.type or "application/octet-stream"})
     return db.storage.from_("imagenes").get_public_url(ruta)
+
+
+BUCKET_COMPROBANTES = "comprobantes"
+LIMITE_COMPROBANTE = 5 * 1024 * 1024
+
+
+def formato_comprobante(datos):
+    """Reconoce formatos raster permitidos; no admite SVG, HTML ni archivos mayores al límite."""
+    if not isinstance(datos, bytes) or not 0 < len(datos) <= LIMITE_COMPROBANTE:
+        raise ValueError("Tamaño de comprobante no permitido")
+    if datos.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png", "image/png"
+    if datos.startswith(b"\xff\xd8\xff"):
+        return "jpg", "image/jpeg"
+    if datos[:4] == b"RIFF" and datos[8:12] == b"WEBP":
+        return "webp", "image/webp"
+    raise ValueError("Formato de comprobante no permitido")
+
+
+def bucket_privado_comprobantes():
+    # Nunca confiar en el nombre del bucket: verificar que no sea público.
+    if not st.session_state.get("admin") or st.session_state.get("contexto_tienda") != "admin":
+        raise PermissionError("Acceso administrativo requerido")
+    bucket = db.storage.get_bucket(BUCKET_COMPROBANTES)
+    if getattr(bucket, "public", None) is not False:
+        raise RuntimeError("Almacenamiento de comprobantes no privado")
+    return db.storage.from_(BUCKET_COMPROBANTES)
+
+
+def subir_comprobante(archivo):
+    datos = archivo.getvalue()
+    ext, mime = formato_comprobante(datos)
+    ruta = f"{uuid.uuid4().hex}.{ext}"
+    bucket_privado_comprobantes().upload(ruta, datos, {"content-type": mime, "upsert": "false"})
+    # El campo histórico url conserva una referencia interna, nunca un enlace público.
+    return "privado:" + ruta
+
+
+def leer_comprobante(referencia):
+    if not isinstance(referencia, str) or not re.fullmatch(r"privado:[0-9a-f]{32}\.(png|jpg|webp)", referencia):
+        raise ValueError("Referencia de comprobante no permitida")
+    datos = bucket_privado_comprobantes().download(referencia.removeprefix("privado:"))
+    _, mime = formato_comprobante(datos)
+    return datos, mime
 
 
 def validar_descuento(codigo):
@@ -526,10 +574,10 @@ def comprobante_html(c):
     pagos = "".join(
         f"<tr><td>{esc(str(p['metodo']))}</td><td style='text-align:right'>{money(a_int(p.get('monto')))}</td></tr>"
         for p in (c.get("pagos") or []))
-    capturas = "".join(
-        f"<p style='margin:8px 0'><b>Comprobante de transferencia</b><br>"
-        f"<img src='{esc(p['url'], quote=True)}' style='max-width:100%;max-height:340px'></p>"
-        for p in (c.get("pagos") or []) if p.get("url"))
+    # Las capturas bancarias son evidencia interna: no incluirlas en documentos descargables.
+    capturas = ("<p style='font-size:12px;color:#555'>Las capturas de transferencia "
+                "se conservan en el panel administrativo.</p>"
+                if any(p.get("url") for p in (c.get("pagos") or [])) else "")
     datos = f"<b>Cliente:</b> {esc(c.get('cliente') or '')}<br>"
     if c.get("instagram"):
         datos += f"<b>Instagram:</b> @{esc(c['instagram'])}<br>"
@@ -695,6 +743,12 @@ def cuentas_habilitadas():
     return os.environ.get("SCENE_ONE_ACCOUNTS_ENABLED", "").lower() == "true"
 
 
+def correo_beta_autorizado(correo):
+    # Durante la beta, solo cuentas autorizadas por el equipo. Sin lista, denegar.
+    permitidos = {x.strip().casefold() for x in os.environ.get("SCENE_ONE_BETA_EMAILS", "").split(",") if x.strip()}
+    return bool(correo and correo.strip().casefold() in permitidos)
+
+
 def cliente_auth():
     # Nunca usar el cliente global privilegiado para autenticar clientes.
     # Una instancia y sus tokens viven únicamente en la sesión de Streamlit.
@@ -712,7 +766,8 @@ def usuario_verificado():
         return None
     # get_user verifica el token en el servidor de Auth; no confiar en datos del formulario.
     usuario = auth.get_user().user
-    if not usuario or not usuario.email or not usuario.email_confirmed_at or getattr(usuario, "is_anonymous", False):
+    if (not usuario or not usuario.email or not usuario.email_confirmed_at
+            or getattr(usuario, "is_anonymous", False) or not correo_beta_autorizado(usuario.email)):
         return None
     return usuario
 
@@ -724,7 +779,8 @@ def limpiar_sesion_cliente(conservar_auth=False):
             continue
         if k in {"cliente_auth", "carrito", "carrito_usuario", "carrito_version",
                  "ultima_reserva", "reserva_ok", "codigo_descuento", "solicitud_cuenta",
-                 "cuenta_correo_pendiente", "cuenta_correo", "cuenta_aviso", "res_n"} or k.startswith(
+                 "cuenta_correo_pendiente", "cuenta_correo", "cuenta_aviso", "res_n",
+                 "ultimo_comprobante"} or k.startswith(
                      ("res_nombre_", "res_mail_", "res_ig_", "res_nota_", "cq_", "cod_in_",
                       "cant_", "talla_", "del_", "add_", "res_enviar_", "aplicar_cod_")):
             st.session_state.pop(k, None)
@@ -735,6 +791,8 @@ def separar_contextos_tienda(contexto):
     anterior = st.session_state.get("contexto_tienda")
     if anterior is not None and anterior != contexto:
         limpiar_sesion_cliente()
+        if anterior == "admin":
+            st.session_state.admin = False
     st.session_state.contexto_tienda = contexto
 
 
@@ -876,12 +934,15 @@ def panel_cuenta():
     with st.expander("Mi cuenta · Crear cuenta / Iniciar sesión", expanded=bool(pendiente)):
         st.caption("Te enviaremos un código de acceso al correo. La primera verificación activa tu cuenta.")
         st.caption("Puedes explorar la tienda sin cuenta. El carrito se guarda cuando ingresas.")
+        st.caption("Acceso limitado a participantes autorizados durante la beta.")
         with st.form("cuenta_enviar_codigo"):
             correo = st.text_input("Correo electrónico", key="cuenta_correo", max_chars=254)
             enviar_codigo = st.form_submit_button("Enviar código")
         if enviar_codigo:
             if not correo_valido(correo.strip()):
                 st.warning("Escribe un correo válido.")
+            elif not correo_beta_autorizado(correo):
+                st.info("El acceso de clientes se encuentra en una beta cerrada. Contacta al equipo de Scene One.")
             else:
                 try:
                     cliente_auth().auth.sign_in_with_otp({
@@ -1216,7 +1277,15 @@ def mostrar_pagos(pagos):
         estado = "verificado" if pg.get("verificado") else "por verificar"
         st.write(f"{pg['metodo']} - {money(a_int(pg.get('monto')))} ({estado})")
         if pg.get("url"):
-            st.image(pg["url"], width=260)
+            try:
+                datos, mime = leer_comprobante(pg["url"])
+                imagen = base64.b64encode(datos).decode("ascii")
+                # No crear URL pública ni de Storage firmada. Mostrar solo dentro de la sesión admin.
+                components.html(f"<img alt='Comprobante de transferencia' src='data:{mime};base64,{imagen}' "
+                                "style='max-width:100%;max-height:340px;object-fit:contain'>",
+                                height=350, scrolling=True)
+            except Exception:
+                st.warning("Comprobante no disponible en almacenamiento privado. No se abrirán enlaces antiguos o públicos.")
 
 
 def admin_reservas():
@@ -1288,7 +1357,7 @@ def admin_reservas():
                         st.warning("Sube la captura del comprobante de la transferencia.")
                     else:
                         try:
-                            url = subir_imagen(comp, "comprobantes") if metodo_p == "Transferencia" else None
+                            url = subir_comprobante(comp) if metodo_p == "Transferencia" else None
                             pagos.append({"metodo": metodo_p, "monto": a_int(monto_p), "url": url, "fecha": ahora(),
                                           "verificado": True, "origen": "admin"})
                             guardar_pagos(r["id"], pagos)
@@ -1422,7 +1491,7 @@ def admin_pos():
                 monto_desc = int(round(subtotal * descuento["porcentaje"] / 100))
                 total = subtotal - monto_desc
             try:
-                url = subir_imagen(comp, "comprobantes") if metodo == "Transferencia" else None
+                url = subir_comprobante(comp) if metodo == "Transferencia" else None
             except Exception as e:
                 st.error(f"No se pudo subir el comprobante. Detalle técnico: {e}")
                 return
@@ -2229,6 +2298,9 @@ def pagina_admin():
             clave = st.text_input("Contraseña", type="password")
             entrar = st.form_submit_button("Entrar", use_container_width=True)
         if entrar:
+            if time.monotonic() < st.session_state.get("admin_reintento_en", 0):
+                st.warning("Demasiados intentos. Espera un momento antes de volver a ingresar.")
+                return
             adm = st.secrets.get("admin", {})
             correo_configurado = adm.get("email")
             try:
@@ -2238,8 +2310,14 @@ def pagina_admin():
                 return
             if correo_configurado and correo.strip() == correo_configurado and verificar_clave_admin(clave, cfg_login):
                 st.session_state.admin = True
+                st.session_state.pop("admin_intentos", None)
+                st.session_state.pop("admin_reintento_en", None)
                 st.rerun()
             else:
+                intentos = st.session_state.get("admin_intentos", 0) + 1
+                st.session_state.admin_intentos = intentos
+                if intentos >= 5:
+                    st.session_state.admin_reintento_en = time.monotonic() + min(300, 30 * (intentos - 4))
                 st.error("Correo o contraseña incorrectos")
         return
 
@@ -2251,6 +2329,7 @@ def pagina_admin():
         st.success("Sesión iniciada como Admin")
         if st.button("Cerrar sesión", use_container_width=True):
             st.session_state.admin = False
+            limpiar_sesion_cliente()
             st.rerun()
 
     if menu == "Tienda":
