@@ -1884,6 +1884,135 @@ if "flash" in st.session_state:
     st.toast(st.session_state.pop("flash"))
 
 
+def cuentas_habilitadas():
+    return os.environ.get("SCENE_ONE_ACCOUNTS_ENABLED", "").strip().lower() == "true"
+
+
+def correo_beta_autorizado(correo):
+    permitidos = {x.strip().casefold() for x in os.environ.get("SCENE_ONE_BETA_EMAILS", "").split(",") if x.strip()}
+    return bool(correo and correo.strip().casefold() in permitidos)
+
+
+def cliente_auth():
+    # Cliente independiente por sesión, nunca el cliente administrativo global.
+    if "cliente_auth" not in st.session_state:
+        key = os.environ.get("SUPABASE_AUTH_KEY", "")
+        if not key.startswith("sb_publishable_"):
+            raise RuntimeError("Auth no configurado")
+        st.session_state.cliente_auth = create_client(st.secrets["SUPABASE_URL"], key)
+    return st.session_state.cliente_auth
+
+
+def usuario_verificado():
+    auth = cliente_auth().auth
+    if auth.get_session() is None:
+        return None
+    usuario = auth.get_user().user
+    if (not usuario or not usuario.email or not usuario.email_confirmed_at
+            or getattr(usuario, "is_anonymous", False) or not correo_beta_autorizado(usuario.email)):
+        return None
+    return usuario
+
+
+def limpiar_acceso_cuenta():
+    for k in list(st.session_state.keys()):
+        if k == "cliente_auth" or k.startswith("cuenta_"):
+            st.session_state.pop(k, None)
+
+
+def codigo_otp_valido(token):
+    return isinstance(token, str) and re.fullmatch(r"[0-9]{8}", token.strip()) is not None
+
+
+def solicitar_codigo_cuenta(correo, registro):
+    correo = correo.strip().casefold()
+    if not cuentas_habilitadas() or not correo_valido(correo) or not correo_beta_autorizado(correo):
+        return False
+    cliente_auth().auth.sign_in_with_otp({"email": correo, "options": {"should_create_user": bool(registro)}})
+    return True
+
+
+def panel_acceso_cuenta():
+    """Acceso visible en el catálogo, sin activar reservas ni el carrito de DEV-004."""
+    if not cuentas_habilitadas():
+        with st.expander("Mi cuenta · Iniciar sesión / Registrarse"):
+            st.caption("El acceso de clientes aún no está habilitado. Puedes explorar el catálogo.")
+        return
+    aviso = st.session_state.pop("cuenta_aviso", None)
+    if aviso:
+        st.info(aviso)
+    usuario = None
+    try:
+        if "cliente_auth" in st.session_state:
+            usuario = usuario_verificado()
+    except Exception:
+        limpiar_acceso_cuenta()
+        st.warning("No pudimos comprobar tu sesión. Intenta ingresar nuevamente.")
+    if usuario:
+        with st.expander("Mi cuenta · " + usuario.email):
+            st.caption("Correo verificado. Sesión de cliente iniciada.")
+            st.caption("El catálogo está disponible; reservas e historial se habilitarán más adelante.")
+            if st.button("Cerrar sesión", key="cuenta_salir"):
+                try:
+                    cliente_auth().auth.sign_out()
+                    aviso = "Sesión cerrada."
+                except Exception:
+                    aviso = "Sesión local cerrada. No pudimos confirmar la revocación remota."
+                limpiar_acceso_cuenta()
+                st.session_state.cuenta_aviso = aviso
+                st.rerun()
+        return
+    # No conservar datos de una cuenta anterior cuyo token expiró o fue revocado.
+    if st.session_state.get("cuenta_usuario_verificado"):
+        limpiar_acceso_cuenta()
+    pendiente = st.session_state.get("cuenta_correo_pendiente")
+    with st.expander("Mi cuenta · Iniciar sesión / Registrarse", expanded=bool(pendiente)):
+        st.caption("Ingresa con tu correo y un código de seguridad, sin contraseña.")
+        st.caption("Acceso en beta cerrada. Por ahora solo pueden ingresar participantes autorizados.")
+        with st.form("cuenta_solicitud"):
+            modo = st.radio("¿Cómo quieres continuar?", ["Iniciar sesión", "Crear cuenta"], horizontal=True,
+                            key="cuenta_modo")
+            correo = st.text_input("Correo electrónico", max_chars=254, key="cuenta_correo")
+            enviar = st.form_submit_button("Enviar código", use_container_width=True)
+        if enviar:
+            st.session_state.pop("cuenta_correo_pendiente", None)
+            if not correo_valido(correo):
+                st.warning("Escribe un correo válido.")
+            else:
+                try:
+                    if solicitar_codigo_cuenta(correo, modo == "Crear cuenta"):
+                        st.session_state.cuenta_correo_pendiente = correo.strip().casefold()
+                        st.success("Revisa tu correo e ingresa el código recibido.")
+                    else:
+                        st.info("El acceso aún está limitado a participantes autorizados.")
+                except Exception:
+                    st.error("No pudimos enviar el código. Comprueba que tu cuenta esté autorizada o intenta más tarde.")
+        pendiente = st.session_state.get("cuenta_correo_pendiente")
+        if pendiente:
+            with st.form("cuenta_verificacion", clear_on_submit=True):
+                st.caption("Código solicitado para " + pendiente)
+                token = st.text_input("Código de acceso (8 dígitos)", type="password", max_chars=8)
+                verificar = st.form_submit_button("Verificar e ingresar", use_container_width=True)
+            if verificar:
+                if not codigo_otp_valido(token):
+                    st.warning("Ingresa los ocho dígitos del código recibido.")
+                else:
+                    try:
+                        if not correo_beta_autorizado(pendiente) or not cuentas_habilitadas():
+                            raise PermissionError("Acceso no autorizado")
+                        cliente_auth().auth.verify_otp({"email": pendiente, "token": token.strip(), "type": "email"})
+                        verificado = usuario_verificado()
+                        if not verificado or verificado.email.casefold() != pendiente:
+                            raise RuntimeError("Cuenta no verificada")
+                    except Exception:
+                        st.session_state.pop("cliente_auth", None)
+                        st.error("No pudimos verificar el código. Comprueba su validez e intenta nuevamente.")
+                    else:
+                        st.session_state.pop("cuenta_correo_pendiente", None)
+                        st.session_state.cuenta_usuario_verificado = str(verificado.id)
+                        st.rerun()
+
+
 def reservas_publicas_habilitadas():
     # Solo habilitar tras validar reservas, stock y concurrencia.
     return os.environ.get("SCENE_ONE_PUBLIC_RESERVATIONS_ENABLED", "").strip().lower() == "true"
@@ -1894,6 +2023,7 @@ def separar_contextos_apertura(contexto):
     if anterior != contexto:
         if anterior == "admin":
             st.session_state.admin = False
+        limpiar_acceso_cuenta()
         for k in list(st.session_state.keys()):
             if k in {"carrito", "ultima_reserva", "reserva_ok", "codigo_descuento",
                      "ultimo_comprobante", "res_n"} or k.startswith(
@@ -1907,6 +2037,7 @@ def vista_catalogo_apertura(cfg):
     # Portada neutral: no anunciar un drop disponible mientras el catálogo esté vacío.
     portada = {**cfg, "titulo": "SCENE ONE", "subtitulo": "Explora el catálogo y descubre nuestras novedades."}
     hero(portada)
+    panel_acceso_cuenta()
     st.markdown("## Catálogo")
     st.caption("Consulta disponibilidad y coordina directamente con nuestro equipo. No se realizan pagos ni reservas en línea por ahora.")
     if "carrito" not in st.session_state:
