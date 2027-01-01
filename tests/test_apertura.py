@@ -12,7 +12,9 @@ tree = ast.parse(src.read_text(encoding="utf-8"))
 compile(tree, str(src), "exec")
 names = {"reservas_publicas_habilitadas", "separar_contextos_apertura",
          "vista_catalogo_apertura", "formato_comprobante", "bucket_privado_comprobantes",
-         "subir_imagen", "leer_comprobante", "pagina_publica"}
+         "subir_imagen", "leer_comprobante", "pagina_publica", "limpiar_acceso_cuenta",
+         "cuentas_habilitadas", "correo_beta_autorizado", "codigo_otp_valido", "solicitar_codigo_cuenta",
+         "correo_valido", "usuario_verificado", "cliente_auth", "panel_acceso_cuenta"}
 scope = {"os": os, "re": re, "LIMITE_COMPROBANTE": 5*1024*1024,
          "BUCKET_COMPROBANTES": "comprobantes", "INSTAGRAM": "https://instagram.com/sceneoneclub"}
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef)
@@ -50,11 +52,46 @@ class OpeningTests(unittest.TestCase):
         scope["st"] = Mock(session_state=State())
         scope["hero"] = Mock()
         scope["catalogo"] = Mock()
+        scope["panel_acceso_cuenta"] = Mock()
         scope["vista_catalogo_apertura"]({"titulo": "DROP DISPONIBLE", "instagram": scope["INSTAGRAM"]})
         scope["catalogo"].assert_called_once_with({"titulo": "DROP DISPONIBLE", "instagram": scope["INSTAGRAM"]},
                                                  permitir_reservar=False)
         self.assertEqual(scope["hero"].call_args.args[0]["titulo"], "SCENE ONE")
         scope["st"].link_button.assert_called_once()
+        scope["panel_acceso_cuenta"].assert_called_once()
+
+    def test_otp_request_only_authorized_and_correct_mode(self):
+        fn = scope["solicitar_codigo_cuenta"]
+        original = scope["cliente_auth"]
+        client = Mock()
+        scope["cliente_auth"] = lambda: client
+        try:
+            with patch.dict(os.environ, {"SCENE_ONE_ACCOUNTS_ENABLED": "true",
+                                         "SCENE_ONE_BETA_EMAILS": "a@example.invalid"}, clear=True):
+                self.assertFalse(fn("b@example.invalid", True))
+                client.auth.sign_in_with_otp.assert_not_called()
+                self.assertTrue(fn(" A@example.invalid ", False))
+                client.auth.sign_in_with_otp.assert_called_with(
+                    {"email": "a@example.invalid", "options": {"should_create_user": False}})
+                self.assertTrue(fn("a@example.invalid", True))
+                client.auth.sign_in_with_otp.assert_called_with(
+                    {"email": "a@example.invalid", "options": {"should_create_user": True}})
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertFalse(fn("a@example.invalid", True))
+            self.assertEqual(client.auth.sign_in_with_otp.call_count, 2)
+        finally:
+            scope["cliente_auth"] = original
+
+    def test_otp_eight_digits(self):
+        self.assertTrue(scope["codigo_otp_valido"]("01234567"))
+        for v in ("123456", "123456789", "1234abcd", None):
+            self.assertFalse(scope["codigo_otp_valido"](v))
+
+    def test_account_cleanup(self):
+        scope["st"] = SimpleNamespace(session_state=State(
+            cliente_auth=object(), cuenta_correo="example", cuenta_usuario_verificado="x", admin=False))
+        scope["limpiar_acceso_cuenta"]()
+        self.assertEqual(scope["st"].session_state, {"admin": False})
 
     def test_route_change_clears_admin_and_receipt(self):
         scope["st"] = SimpleNamespace(session_state=State(contexto_tienda="admin", admin=True,
