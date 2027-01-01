@@ -1,0 +1,20 @@
+name: Apertura catalogue preflight
+on:
+  push:
+    branches: [release/apertura-catalogo]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and test
+        run: |
+          python3 -m py_compile app/APP.py
+          python3 -m unittest discover -s tests -p test_apertura.py -v
