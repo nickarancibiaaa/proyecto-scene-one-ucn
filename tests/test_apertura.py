@@ -36,6 +36,11 @@ class State(dict):
 
 
 class OpeningTests(unittest.TestCase):
+    def setUp(self):
+        # Isolate changes to globals made by mocked view tests.
+        previous = dict(scope)
+        self.addCleanup(lambda: (scope.clear(), scope.update(previous)))
+
     def test_reservations_disabled_by_default(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertFalse(scope["reservas_publicas_habilitadas"]())
