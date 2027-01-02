@@ -1,5 +1,6 @@
 """Preflight for the opening catalogue; no connection or real commercial data."""
 import ast
+import html as html_lib
 from urllib.parse import urlsplit
 import os
 import re
@@ -16,8 +17,9 @@ names = {"reservas_publicas_habilitadas", "separar_contextos_apertura",
          "subir_imagen", "leer_comprobante", "pagina_publica", "limpiar_acceso_cuenta",
          "cuentas_habilitadas", "correo_beta_autorizado", "codigo_otp_valido", "solicitar_codigo_cuenta",
          "correo_valido", "usuario_verificado", "cliente_auth", "panel_acceso_cuenta",
-         "url_editorial", "color_editorial", "contraste_editorial", "productos_editoriales", "a_int", "clave_talla"}
-scope = {"os": os, "re": re, "urlsplit": urlsplit, "ORDEN_TALLAS": ["XS","S","M","L","XL"], "NOMBRE_TIENDA": "SCENE ONE", "LIMITE_COMPROBANTE": 5*1024*1024,
+         "url_editorial", "color_editorial", "contraste_editorial", "productos_editoriales", "a_int", "clave_talla",
+         "marca_editorial_html", "encabezado_editorial", "portada_editorial", "estilos_editoriales", "txt_html"}
+scope = {"html_lib": html_lib, "os": os, "re": re, "urlsplit": urlsplit, "ORDEN_TALLAS": ["XS","S","M","L","XL"], "NOMBRE_TIENDA": "SCENE ONE", "LIMITE_COMPROBANTE": 5*1024*1024,
          "BUCKET_COMPROBANTES": "comprobantes", "INSTAGRAM": "https://instagram.com/sceneoneclub"}
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef)
                               and n.name in names], type_ignores=[]), str(src), "exec"), scope)
@@ -73,6 +75,43 @@ class OpeningTests(unittest.TestCase):
         scope["vista_catalogo_apertura"]({})
         scope["panel_acceso_cuenta"].assert_called_once_with(expandido=True)
         scope["catalogo_editorial"].assert_not_called()
+
+    def test_banner_contrast_overrides_general_text_color(self):
+        scope["st"] = MagicMock(session_state=State())
+        scope["estilos_editoriales"]({"color_texto":"#171717","color_fondo":"#ffffff"})
+        css = scope["st"].markdown.call_args.args[0]
+        self.assertIn(".scene-hero.scene-hero-photo *", css)
+        self.assertIn("color:#ffffff!important", css)
+        scope["portada_editorial"]({"banner_url":"https://example.invalid/banner.webp",
+                                     "titulo":"DROP 03","subtitulo":"Nueva colección"}, True)
+        markup = scope["st"].markdown.call_args.args[0]
+        self.assertIn('class="scene-hero scene-hero-photo"', markup)
+        self.assertIn("<h1>DROP 03</h1>", markup)
+        self.assertIn("linear-gradient", markup)
+        self.assertNotIn("!important", markup)
+        scope["portada_editorial"]({"color_banner":"#ffffff"}, False)
+        self.assertIn("scene-hero-light", scope["st"].markdown.call_args.args[0])
+        scope["portada_editorial"]({"color_banner":"#111111"}, False)
+        self.assertIn("scene-hero-dark", scope["st"].markdown.call_args.args[0])
+
+    def test_brand_retains_uploaded_logo_and_name(self):
+        marca = scope["marca_editorial_html"]
+        result = marca({"nombre_tienda":"Scene One", "logo_url":"https://example.invalid/logo.png"})
+        self.assertIn('class="scene-logo"', result)
+        self.assertIn('src="https://example.invalid/logo.png"', result)
+        self.assertIn('class="scene-wordmark">Scene One', result)
+        self.assertNotIn("<img", marca({"logo_url":"javascript:alert(1)"}))
+        self.assertIn("SCENE ONE", marca({}))
+
+    def test_header_uses_navigation_with_default(self):
+        st = MagicMock(session_state=State())
+        st.columns.return_value = (MagicMock(),MagicMock())
+        st.segmented_control.return_value = "Mi cuenta"
+        scope["st"] = st
+        self.assertEqual(scope["encabezado_editorial"]({}), "Mi cuenta")
+        self.assertEqual(st.segmented_control.call_args.kwargs["default"], "Inicio")
+        st.segmented_control.return_value = None
+        self.assertEqual(scope["encabezado_editorial"]({}), "Inicio")
 
     def test_catalog_groups_sizes_filters_and_prices(self):
         fn = scope["productos_editoriales"]
