@@ -14,7 +14,7 @@ import uuid
 from datetime import timedelta
 from email.message import EmailMessage
 import html as html_lib
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 from pathlib import Path
 import pandas as pd
 import streamlit as st
@@ -1811,6 +1811,7 @@ def admin_diseno(cfg):
     nuevo = dict(cfg)
 
     st.subheader("Colores")
+    st.caption("Paleta editorial sugerida: blanco, negro y gris. Puedes modificar cada color libremente.")
     c1, c2 = st.columns(2)
     nuevo["color_fondo"] = c1.color_picker("Fondo principal", cfg["color_fondo"])
     nuevo["color_banner"] = c2.color_picker("Color del banner", cfg["color_banner"])
@@ -1842,7 +1843,7 @@ def admin_diseno(cfg):
 
     st.divider()
     st.subheader("Imágenes")
-    logo = st.file_uploader("Logo de la tienda (aparece arriba a la izquierda, siempre)", type=["png", "jpg", "jpeg", "webp"])
+    logo = st.file_uploader("Logo de la tienda (encabezado público y panel)", type=["png", "jpg", "jpeg", "webp"])
     foto = st.file_uploader("Foto de fondo del banner (opcional)", type=["png", "jpg", "jpeg", "webp"])
     if cfg.get("banner_url") and st.checkbox("Quitar foto actual del banner"):
         nuevo["banner_url"] = ""
@@ -1875,8 +1876,6 @@ def admin_diseno(cfg):
 # ----------------------------------------------------------------------
 cfg = cargar_config()
 aplicar_estilos(cfg)
-if cfg.get("logo_url"):
-    st.logo(cfg["logo_url"], size="large")
 
 if "admin" not in st.session_state:
     st.session_state.admin = False
@@ -1932,10 +1931,10 @@ def solicitar_codigo_cuenta(correo, registro):
     return True
 
 
-def panel_acceso_cuenta():
+def panel_acceso_cuenta(expandido=False):
     """Acceso visible en el catálogo, sin activar reservas ni el carrito de DEV-004."""
     if not cuentas_habilitadas():
-        with st.expander("Mi cuenta · Iniciar sesión / Registrarse"):
+        with st.expander("Mi cuenta · Iniciar sesión / Registrarse", expanded=expandido):
             st.caption("El acceso de clientes aún no está habilitado. Puedes explorar el catálogo.")
         return
     aviso = st.session_state.pop("cuenta_aviso", None)
@@ -1949,7 +1948,7 @@ def panel_acceso_cuenta():
         limpiar_acceso_cuenta()
         st.warning("No pudimos comprobar tu sesión. Intenta ingresar nuevamente.")
     if usuario:
-        with st.expander("Mi cuenta · " + usuario.email):
+        with st.expander("Mi cuenta · " + usuario.email, expanded=expandido):
             st.caption("Correo verificado. Sesión de cliente iniciada.")
             st.caption("El catálogo está disponible; reservas e historial se habilitarán más adelante.")
             if st.button("Cerrar sesión", key="cuenta_salir"):
@@ -1966,7 +1965,7 @@ def panel_acceso_cuenta():
     if st.session_state.get("cuenta_usuario_verificado"):
         limpiar_acceso_cuenta()
     pendiente = st.session_state.get("cuenta_correo_pendiente")
-    with st.expander("Mi cuenta · Iniciar sesión / Registrarse", expanded=bool(pendiente)):
+    with st.expander("Mi cuenta · Iniciar sesión / Registrarse", expanded=expandido or bool(pendiente)):
         st.caption("Ingresa con tu correo y un código de seguridad, sin contraseña.")
         st.caption("Acceso en beta cerrada. Por ahora solo pueden ingresar participantes autorizados.")
         with st.form("cuenta_solicitud"):
@@ -2033,21 +2032,180 @@ def separar_contextos_apertura(contexto):
         st.session_state.contexto_tienda = contexto
 
 
+def url_editorial(valor):
+    """Solo imágenes y enlaces HTTPS; no insertar CSS ni esquemas activos."""
+    if not isinstance(valor, str) or any(x in valor for x in ("'", '"', "\\", "\n", "\r", "<", ">")):
+        return ""
+    try:
+        u = urlsplit(valor)
+        return valor if u.scheme == "https" and u.hostname and not u.username and not u.password else ""
+    except ValueError:
+        return ""
+
+
+def color_editorial(valor, defecto):
+    return valor if isinstance(valor, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", valor) else defecto
+
+
+def contraste_editorial(color):
+    componentes = [int(color[i:i+2], 16) / 255 for i in (1, 3, 5)]
+    lineales = [x/12.92 if x <= .04045 else ((x+.055)/1.055)**2.4 for x in componentes]
+    l = sum(x*y for x,y in zip(lineales, (.2126,.7152,.0722)))
+    return "#111111" if l > .179 else "#ffffff"
+
+
+def estilos_editoriales(cfg):
+    fondo = color_editorial(cfg.get("color_fondo"), "#ffffff")
+    texto = color_editorial(cfg.get("color_texto"), "#171717")
+    boton = color_editorial(cfg.get("color_boton"), "#171717")
+    st.markdown(f"""<style>
+    [data-testid="stMainBlockContainer"] {{max-width: 100%; padding: 2rem 2.5rem 3rem;}}
+    .stApp {{background: {fondo};}}
+    .st-key-scene_header {{border-bottom: 1px solid {texto}30; padding-bottom: .85rem;}}
+    .st-key-scene_header [role="radiogroup"] {{justify-content:center; gap: 1.4rem; flex-wrap: wrap;}}
+    .st-key-scene_header [data-testid="stImage"] {{display:flex; justify-content:center;}}
+    .st-key-scene_header [data-testid="stImage"] img {{max-height:64px; width:auto; object-fit:contain;}}
+    .scene-wordmark {{text-align:center; font-size:clamp(1.25rem,3vw,2rem); font-weight:800; letter-spacing:.24em; color:{texto};}}
+    .scene-hero {{position:relative; min-height:clamp(340px,61vw,660px); display:flex; flex-direction:column; justify-content:flex-end;
+      padding:clamp(20px,5vw,76px); background-size:cover; background-position:center; overflow:hidden;}}
+    .scene-hero h1 {{font-size:clamp(2.3rem,6vw,5.5rem)!important; font-weight:800; line-height:1; margin:0; max-width:850px;}}
+    .scene-hero p {{font-size:clamp(.9rem,1.6vw,1.15rem); max-width:620px; margin: .8rem 0 0;}}
+    .scene-kicker {{font-size:.72rem; font-weight:700; letter-spacing:.18em; text-transform:uppercase; margin-bottom:.8rem;}}
+    .scene-grid {{display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap: 1.6rem 1rem;}}
+    .scene-product {{min-width:0;}}
+    .scene-product img,.scene-photo-empty {{width:100%; aspect-ratio:3/4; object-fit:contain; display:block; background:{texto}08;}}
+    .scene-photo-empty {{display:grid; place-items:center; font-size:.75rem; letter-spacing:.08em;}}
+    .scene-product-name {{font-weight:600; font-size:.96rem; margin:.65rem 0 .15rem; overflow-wrap:anywhere;}}
+    .scene-price {{font-size:.9rem; margin:.1rem 0;}}
+    .scene-sizes {{font-size:.76rem; opacity:.72; margin-top:.35rem; overflow-wrap:anywhere;}}
+    .scene-empty {{padding:4rem 1rem; text-align:center; border-top:1px solid {texto}25; border-bottom:1px solid {texto}25;}}
+    .scene-empty h3 {{font-size:1.25rem; letter-spacing:.03em;}}
+    .stButton > button,.stFormSubmitButton > button,.stLinkButton > a {{border-radius:2px;}}
+    .stButton > button,.stFormSubmitButton > button {{color:{contraste_editorial(boton)};}}
+    .stButton > button:hover,.stFormSubmitButton > button:hover {{color:{contraste_editorial(boton)};}}
+    @media (max-width:1000px) {{.scene-grid {{grid-template-columns:repeat(3,minmax(0,1fr));}}}}
+    @media (max-width:640px) {{
+       [data-testid="stMainBlockContainer"] {{padding:1.25rem .9rem 2rem;}}
+       .scene-grid {{grid-template-columns:repeat(2,minmax(0,1fr)); gap:1.2rem .65rem;}}
+       .st-key-scene_header [role="radiogroup"] {{gap:.45rem;}}
+       .scene-hero {{min-height:360px;}}
+    }}
+    </style>""", unsafe_allow_html=True)
+
+
+def encabezado_editorial(cfg):
+    with st.container(key="scene_header"):
+        logo = url_editorial(cfg.get("logo_url"))
+        if logo:
+            st.image(logo, width=150)
+        else:
+            st.markdown("<div class='scene-wordmark'>" + txt_html(cfg.get("nombre_tienda") or NOMBRE_TIENDA) + "</div>", unsafe_allow_html=True)
+        return st.radio("Navegación de la tienda", ["Inicio", "Catálogo", "Mi cuenta"], horizontal=True,
+                        label_visibility="collapsed", key="scene_navegacion")
+
+
+def portada_editorial(cfg, hay_productos):
+    banner = url_editorial(cfg.get("banner_url"))
+    color = color_editorial(cfg.get("color_banner"), "#171717")
+    fondo = color
+    tinta = contraste_editorial(color)
+    if banner:
+        fondo = f"linear-gradient(0deg,rgba(0,0,0,.58),rgba(0,0,0,.08)),url('{banner}') center/cover"
+        tinta = "#ffffff"
+    titulo = cfg.get("titulo") if hay_productos else (cfg.get("nombre_tienda") or NOMBRE_TIENDA)
+    subtitulo = cfg.get("subtitulo") if hay_productos else "Descubre la escena. Próximamente nuevas prendas."
+    html = f'<section class="scene-hero" style="background:{fondo};color:{tinta}">'
+    html += f'<div class="scene-kicker">{txt_html(cfg.get("nombre_tienda") or NOMBRE_TIENDA)}</div>'
+    if titulo:
+        html += f'<h1 style="color:{tinta}!important">{txt_html(titulo)}</h1>'
+    if subtitulo:
+        html += f'<p style="color:{tinta}!important">{txt_html(subtitulo)}</p>'
+    st.markdown(html + "</section>", unsafe_allow_html=True)
+
+
+def productos_editoriales(productos, categoria="Todas", busqueda="", orden="Nombre A-Z"):
+    grupos = {}
+    for p in productos:
+        if not p.get("activo", True) or a_int(p.get("stock")) <= 0:
+            continue
+        if categoria != "Todas" and p.get("categoria") != categoria:
+            continue
+        nombre = str(p.get("nombre") or "").strip()
+        if not nombre or busqueda.casefold().strip() not in nombre.casefold():
+            continue
+        grupos.setdefault((nombre.casefold(), p.get("categoria") or ""), []).append(p)
+    filas = []
+    for variantes in grupos.values():
+        precios = [a_int(v.get("precio")) for v in variantes]
+        tallas = sorted({str(v.get("talla") or "Única") for v in variantes}, key=clave_talla)
+        filas.append({"nombre": variantes[0]["nombre"], "tallas": tallas, "min": min(precios), "max": max(precios),
+                      "foto": next((url_editorial(v.get("imagen_url")) for v in variantes if url_editorial(v.get("imagen_url"))), "")})
+    if orden == "Menor precio":
+        return sorted(filas, key=lambda p: (p["min"], p["nombre"].casefold()))
+    if orden == "Mayor precio":
+        return sorted(filas, key=lambda p: (-p["max"], p["nombre"].casefold()))
+    return sorted(filas, key=lambda p: p["nombre"].casefold())
+
+
+@st.fragment(run_every="15s")
+def catalogo_editorial():
+    try:
+        productos = listar_productos(True)
+    except Exception:
+        st.warning("No pudimos cargar el catálogo. Intenta nuevamente más tarde.")
+        return
+    disponibles = [p for p in productos if p.get("activo", True) and a_int(p.get("stock")) > 0]
+    if not disponibles:
+        st.markdown("<div class='scene-empty'><div class='scene-kicker'>SCENE ONE</div><h3>Próximamente · Nuevas prendas</h3><p>Estamos preparando nuestro catálogo. Sigue nuestras redes para conocer las novedades.</p></div>", unsafe_allow_html=True)
+        return
+    cats = ["Todas"] + sorted({p["categoria"] for p in disponibles if p.get("categoria") and p["categoria"] != "Todas"})
+    if st.session_state.get("scene_categoria") not in (None, *cats):
+        st.session_state.pop("scene_categoria", None)
+    a,b,c = st.columns([2,1,1])
+    busqueda = a.text_input("Buscar prendas", placeholder="Nombre de la prenda", key="scene_busqueda", max_chars=100)
+    categoria = b.selectbox("Categoría", cats, key="scene_categoria")
+    orden = c.selectbox("Ordenar por", ["Nombre A-Z","Menor precio","Mayor precio"], key="scene_orden")
+    filas = productos_editoriales(disponibles, categoria, busqueda, orden)
+    st.caption(f"{len(filas)} prendas · Precios en CLP")
+    if not filas:
+        st.info("No encontramos prendas con esos filtros.")
+        return
+    html = "<div class='scene-grid'>"
+    for p in filas:
+        nombre = txt_html(p["nombre"])
+        precio = money(p["min"]) if p["min"] == p["max"] else "Desde " + money(p["min"])
+        foto = html_lib.escape(p["foto"], quote=True)
+        imagen = f'<img src="{foto}" alt="{html_lib.escape(str(p["nombre"]), quote=True)}" loading="lazy">' if foto else "<div class='scene-photo-empty'>Sin fotografía</div>"
+        html += f'<article class="scene-product">{imagen}<div class="scene-product-name">{nombre}</div><div class="scene-price">{precio}</div>'
+        html += '<div class="scene-sizes">Tallas: ' + txt_html(" · ".join(p["tallas"])) + "</div></article>"
+    st.markdown(html + "</div>", unsafe_allow_html=True)
+
+
 def vista_catalogo_apertura(cfg):
-    # Portada neutral: no anunciar un drop disponible mientras el catálogo esté vacío.
-    portada = {**cfg, "titulo": "SCENE ONE", "subtitulo": "Explora el catálogo y descubre nuestras novedades."}
-    hero(portada)
-    panel_acceso_cuenta()
-    st.markdown("## Catálogo")
-    st.caption("Consulta disponibilidad y coordina directamente con nuestro equipo. No se realizan pagos ni reservas en línea por ahora.")
-    if "carrito" not in st.session_state:
-        st.session_state.carrito = {}
-    catalogo(cfg, permitir_reservar=False)
+    estilos_editoriales(cfg)
+    vista = encabezado_editorial(cfg)
+    if vista == "Mi cuenta":
+        st.markdown("## Mi cuenta")
+        panel_acceso_cuenta(expandido=True)
+    else:
+        if vista == "Inicio":
+            try:
+                hay_productos = any(p.get("activo", True) and a_int(p.get("stock")) > 0 for p in listar_productos(True))
+            except Exception:
+                hay_productos = False
+            portada_editorial(cfg, hay_productos)
+        st.markdown("## Catálogo")
+        st.caption("Consulta disponibilidad con nuestro equipo. No se realizan pagos ni reservas en línea por ahora.")
+        catalogo_editorial()
     st.divider()
-    st.markdown("### Conecta con Scene One")
-    st.write("Para consultas sobre prendas y disponibilidad, escríbenos por nuestras redes oficiales.")
-    st.link_button("Instagram · Scene One", cfg.get("instagram") or INSTAGRAM)
-    st.caption("SCENE ONE · Antofagasta, Chile")
+    with st.container(key="scene_footer"):
+        st.markdown("### Conecta con " + txt_html(cfg.get("nombre_tienda") or NOMBRE_TIENDA))
+        st.write("Consultas sobre prendas y disponibilidad.")
+        enlaces = [(label, url_editorial(cfg.get(k))) for label,k in (("Instagram","instagram"),("TikTok","tiktok"))]
+        for label, url in enlaces:
+            if url:
+                st.link_button(label + " · Scene One", url)
+        st.caption("SCENE ONE · Antofagasta, Chile")
 
 
 def pagina_publica():
@@ -2112,6 +2270,8 @@ def pagina_publica():
 
 
 def pagina_admin():
+    if cfg.get("logo_url"):
+        st.logo(cfg["logo_url"], size="large")
     separar_contextos_apertura("admin")
     if not st.session_state.admin:
         st.title("Administración — SCENE ONE")
