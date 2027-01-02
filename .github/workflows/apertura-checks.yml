@@ -1,7 +1,7 @@
 name: Apertura catalogue preflight
 on:
   push:
-    branches: [release/apertura-catalogo, release/menu-cuenta, release/layout-editorial, release/contraste-cabecera]
+    branches: [release/apertura-catalogo, release/menu-cuenta, release/layout-editorial, release/contraste-cabecera, release/sobre-scene-one]
   pull_request:
     branches: [main]
 permissions:

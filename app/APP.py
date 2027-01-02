@@ -60,6 +60,14 @@ DEFAULT_CFG = {
     "instagram": INSTAGRAM,
     "tiktok": TIKTOK,
     "datos_transferencia": "",
+    "about_titulo": "Más que ropa. Una forma de pertenecer.",
+    "about_intro": "Somos Scene One, una marca de streetwear nacida en Antofagasta, Chile. Creamos prendas con identidad propia y buscamos conectar a las personas a través de la moda, la cultura urbana y las experiencias compartidas.",
+    "about_historia": "Scene One surge de la idea de vestir de una manera diferente: con diseños propios que expresen quiénes somos. Desde Antofagasta, hemos construido nuestra propuesta a través de colecciones limitadas, ventas directas y encuentros con nuestra comunidad. Cada lanzamiento forma parte de una historia que seguimos escribiendo.",
+    "about_drops": "Trabajamos en colecciones limitadas, donde cada prenda pertenece a un drop y no se repone. Buscamos equilibrar comodidad, calidad y diseño original con precios accesibles. Desarrollamos nuestros diseños desde cero y seguimos explorando nuevas telas, cortes y terminaciones.",
+    "about_comunidad": "La escena se construye entre todos. Nos interesa conectar con nuestra comunidad más allá de la ropa, a través de actividades, eventos y encuentros como los social runs. Queremos que cada persona encuentre en Scene One una forma de expresar su identidad y sentirse parte de algo.",
+    "about_vision": "Nuestro propósito es generar identidad y sentido de pertenencia. Queremos seguir creciendo desde Antofagasta hacia Chile y Latinoamérica, llevando nuestra manera de entender la moda urbana a nuevas comunidades.",
+    "about_foto_historia": "",
+    "about_foto_comunidad": "",
 }
 
 # Tipografías disponibles (una formal, una juvenil y tres populares)
@@ -175,7 +183,7 @@ def renombrar_opcion(tipo, viejo, nuevo):
 
 
 def subir_imagen(archivo, carpeta="productos"):
-    if carpeta not in {"productos", "logos", "banners"}:
+    if carpeta not in {"productos", "logos", "banners", "historia"}:
         raise ValueError("Carpeta pública no permitida")
     ext = archivo.name.split(".")[-1].lower()
     ruta = f"{carpeta}/{uuid.uuid4().hex}.{ext}"
@@ -1830,6 +1838,22 @@ def admin_diseno(cfg):
     nuevo["tiktok"] = st.text_input("Link de TikTok (vacío = no mostrar el ícono)", cfg["tiktok"])
 
     st.divider()
+    st.subheader("Sobre Scene One")
+    st.caption("Edita la historia pública de la marca. Las fotografías son opcionales; publica únicamente material autorizado.")
+    nuevo["about_titulo"] = st.text_input("Título de la historia", cfg["about_titulo"], max_chars=180)
+    nuevo["about_intro"] = st.text_area("Presentación de la marca", cfg["about_intro"], height=120, max_chars=2000)
+    nuevo["about_historia"] = st.text_area("Nuestros orígenes", cfg["about_historia"], height=150, max_chars=3000)
+    nuevo["about_drops"] = st.text_area("Diseño y colecciones", cfg["about_drops"], height=150, max_chars=3000)
+    nuevo["about_comunidad"] = st.text_area("Nuestra comunidad", cfg["about_comunidad"], height=150, max_chars=3000)
+    nuevo["about_vision"] = st.text_area("Propósito y visión", cfg["about_vision"], height=120, max_chars=3000)
+    historia_fotos = {}
+    for campo, etiqueta in (("about_foto_historia", "Fotografía de la historia"), ("about_foto_comunidad", "Fotografía de comunidad")):
+        if cfg.get(campo):
+            st.image(cfg[campo], width=180)
+            if st.checkbox("Quitar " + etiqueta.lower(), key="quitar_" + campo):
+                nuevo[campo] = ""
+        historia_fotos[campo] = st.file_uploader(etiqueta, type=["png", "jpg", "jpeg", "webp"], key="subir_" + campo)
+    st.divider()
     st.subheader("Tipografía")
     actual = nombre_fuente(cfg["fuente"])
     familias = {etiqueta: v[0] for etiqueta, v in FUENTES.items()}
@@ -1855,6 +1879,9 @@ def admin_diseno(cfg):
                 nuevo["logo_url"] = subir_imagen(logo, "logos")
             if foto:
                 nuevo["banner_url"] = subir_imagen(foto, "banners")
+            for campo, archivo in historia_fotos.items():
+                if archivo:
+                    nuevo[campo] = subir_imagen(archivo, "historia")
             # Se guarda SOLO lo que cambió; el resto queda intacto
             cambios = {k: v for k, v in nuevo.items() if v != cfg.get(k)}
             if not cambios:
@@ -2087,6 +2114,18 @@ def estilos_editoriales(cfg):
     .scene-hero-photo h1,.scene-hero-photo p,.scene-hero-photo .scene-kicker {{text-shadow:0 2px 12px rgba(0,0,0,.65);}}
     .scene-hero-photo .scene-kicker {{opacity:1;}}
     .scene-kicker {{font-size:.72rem; font-weight:700; letter-spacing:.18em; text-transform:uppercase; margin-bottom:.8rem;}}
+    .scene-about {{max-width:1120px; margin:0 auto; padding:clamp(28px,6vw,90px) 0;}}
+    .scene-about-intro {{max-width:850px; margin:0 auto; text-align:center; padding:clamp(26px,5vw,65px) 0;}}
+    .scene-about h1 {{font-size:clamp(2rem,5vw,4.5rem)!important; line-height:1.06; letter-spacing:-.035em;}}
+    .scene-about h2 {{font-size:clamp(1.45rem,3vw,2.2rem)!important; line-height:1.2;}}
+    .scene-about p {{font-size:clamp(1rem,1.35vw,1.12rem); line-height:1.8; max-width:70ch;}}
+    .scene-about-intro p {{margin:1.25rem auto 0;}}
+    .scene-about-block {{display:grid; grid-template-columns:minmax(0,1fr); gap:clamp(20px,4vw,60px); align-items:center; padding:clamp(25px,5vw,60px) 0; border-top:1px solid {texto}30;}}
+    .scene-about-block.has-photo {{grid-template-columns:repeat(2,minmax(0,1fr));}}
+    .scene-about-block.has-photo.reverse .scene-about-copy {{order:2;}}
+    .scene-about-block img {{width:100%; aspect-ratio:4/3; object-fit:cover; display:block;}}
+    .scene-about-end {{border-top:1px solid {texto}30; padding:clamp(28px,5vw,64px) 0; text-align:center;}}
+    .scene-about-end p {{margin:1rem auto 0;}}
     .scene-grid {{display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap: 1.6rem 1rem;}}
     .scene-product {{min-width:0;}}
     .scene-product img,.scene-photo-empty {{width:100%; aspect-ratio:3/4; object-fit:contain; display:block; background:{texto}08;}}
@@ -2107,6 +2146,9 @@ def estilos_editoriales(cfg):
        .scene-logo {{width:90px; height:44px; padding:6px 10px;}}
        .st-key-scene_navegacion button {{padding:.5rem .65rem;}}
        .scene-hero {{min-height:360px;}}
+       .scene-about-block.has-photo {{grid-template-columns:minmax(0,1fr);}}
+       .scene-about-block.has-photo.reverse .scene-about-copy {{order:0;}}
+       .st-key-scene_navegacion [data-testid="stButtonGroup"] {{flex-wrap:wrap;}}
     }}
     </style>""", unsafe_allow_html=True)
 
@@ -2129,7 +2171,7 @@ def encabezado_editorial(cfg):
         with marca:
             st.markdown(marca_editorial_html(cfg), unsafe_allow_html=True)
         with menu:
-            return st.segmented_control("Navegación de la tienda", ["Inicio", "Catálogo", "Mi cuenta"],
+            return st.segmented_control("Navegación de la tienda", ["Inicio", "Catálogo", "Sobre nosotros", "Mi cuenta"],
                                         default="Inicio", label_visibility="collapsed",
                                         key="scene_navegacion") or "Inicio"
 
@@ -2211,12 +2253,53 @@ def catalogo_editorial():
     st.markdown(html + "</div>", unsafe_allow_html=True)
 
 
+def sobre_scene_one_html(cfg):
+    def contenido(campo):
+        return txt_html(str(cfg.get(campo, DEFAULT_CFG.get(campo, "")) or ""))
+
+    titulo = contenido("about_titulo")
+    intro = contenido("about_intro")
+    html = '<section class="scene-about"><header class="scene-about-intro"><div class="scene-kicker">ANTOFAGASTA · CHILE</div>'
+    html += '<h1>' + (titulo or "Sobre Scene One") + '</h1>'
+    if intro:
+        html += '<p>' + intro + '</p>'
+    html += '</header>'
+    bloques = [
+        ("01 / ORÍGENES", "Nuestra historia", "about_historia", "about_foto_historia"),
+        ("02 / DISEÑO", "Colecciones con identidad", "about_drops", None),
+        ("03 / COMUNIDAD", "Una escena que construimos juntos", "about_comunidad", "about_foto_comunidad"),
+    ]
+    for i, (etiqueta, encabezado, campo, foto_campo) in enumerate(bloques):
+        texto = contenido(campo)
+        foto = url_editorial(cfg.get(foto_campo, "")) if foto_campo else ""
+        if not texto and not foto:
+            continue
+        clase = "scene-about-block" + (" has-photo" if foto else "") + (" reverse" if i == 2 else "")
+        html += f'<article class="{clase}"><div class="scene-about-copy"><div class="scene-kicker">{etiqueta}</div><h2>{encabezado}</h2>'
+        if texto:
+            html += '<p>' + texto + '</p>'
+        html += '</div>'
+        if foto:
+            html += f'<img src="{html_lib.escape(foto, quote=True)}" alt="{encabezado}" loading="lazy">'
+        html += '</article>'
+    vision = contenido("about_vision")
+    if vision:
+        html += '<footer class="scene-about-end"><div class="scene-kicker">04 / PROPÓSITO</div><h2>Desde el norte, hacia nuevos horizontes.</h2><p>' + vision + '</p></footer>'
+    return html + '</section>'
+
+
+def vista_sobre_scene_one(cfg):
+    st.markdown(sobre_scene_one_html(cfg), unsafe_allow_html=True)
+
+
 def vista_catalogo_apertura(cfg):
     estilos_editoriales(cfg)
     vista = encabezado_editorial(cfg)
     if vista == "Mi cuenta":
         st.markdown("## Mi cuenta")
         panel_acceso_cuenta(expandido=True)
+    elif vista == "Sobre nosotros":
+        vista_sobre_scene_one(cfg)
     else:
         if vista == "Inicio":
             try:
