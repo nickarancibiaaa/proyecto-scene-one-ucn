@@ -1,5 +1,6 @@
 """Preflight for the opening catalogue; no connection or real commercial data."""
 import ast
+from urllib.parse import urlsplit
 import os
 import re
 import unittest
@@ -14,8 +15,9 @@ names = {"reservas_publicas_habilitadas", "separar_contextos_apertura",
          "vista_catalogo_apertura", "formato_comprobante", "bucket_privado_comprobantes",
          "subir_imagen", "leer_comprobante", "pagina_publica", "limpiar_acceso_cuenta",
          "cuentas_habilitadas", "correo_beta_autorizado", "codigo_otp_valido", "solicitar_codigo_cuenta",
-         "correo_valido", "usuario_verificado", "cliente_auth", "panel_acceso_cuenta"}
-scope = {"os": os, "re": re, "LIMITE_COMPROBANTE": 5*1024*1024,
+         "correo_valido", "usuario_verificado", "cliente_auth", "panel_acceso_cuenta",
+         "url_editorial", "color_editorial", "contraste_editorial", "productos_editoriales", "a_int", "clave_talla"}
+scope = {"os": os, "re": re, "urlsplit": urlsplit, "ORDEN_TALLAS": ["XS","S","M","L","XL"], "NOMBRE_TIENDA": "SCENE ONE", "LIMITE_COMPROBANTE": 5*1024*1024,
          "BUCKET_COMPROBANTES": "comprobantes", "INSTAGRAM": "https://instagram.com/sceneoneclub"}
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef)
                               and n.name in names], type_ignores=[]), str(src), "exec"), scope)
@@ -50,15 +52,49 @@ class OpeningTests(unittest.TestCase):
 
     def test_public_catalog_has_no_reservation_actions(self):
         scope["st"] = Mock(session_state=State())
-        scope["hero"] = Mock()
-        scope["catalogo"] = Mock()
+        scope["estilos_editoriales"] = Mock()
+        scope["encabezado_editorial"] = Mock(return_value="Catálogo")
+        scope["portada_editorial"] = Mock()
+        scope["catalogo_editorial"] = Mock()
         scope["panel_acceso_cuenta"] = Mock()
-        scope["vista_catalogo_apertura"]({"titulo": "DROP DISPONIBLE", "instagram": scope["INSTAGRAM"]})
-        scope["catalogo"].assert_called_once_with({"titulo": "DROP DISPONIBLE", "instagram": scope["INSTAGRAM"]},
-                                                 permitir_reservar=False)
-        self.assertEqual(scope["hero"].call_args.args[0]["titulo"], "SCENE ONE")
-        scope["st"].link_button.assert_called_once()
-        scope["panel_acceso_cuenta"].assert_called_once()
+        scope["txt_html"] = str
+        cfg = {"nombre_tienda": "SCENE ONE", "instagram": scope["INSTAGRAM"]}
+        scope["vista_catalogo_apertura"](cfg)
+        scope["catalogo_editorial"].assert_called_once()
+        scope["panel_acceso_cuenta"].assert_not_called()
+
+    def test_menu_account_opens_form(self):
+        scope["st"] = Mock(session_state=State())
+        scope["estilos_editoriales"] = Mock()
+        scope["encabezado_editorial"] = Mock(return_value="Mi cuenta")
+        scope["catalogo_editorial"] = Mock()
+        scope["panel_acceso_cuenta"] = Mock()
+        scope["txt_html"] = str
+        scope["vista_catalogo_apertura"]({})
+        scope["panel_acceso_cuenta"].assert_called_once_with(expandido=True)
+        scope["catalogo_editorial"].assert_not_called()
+
+    def test_catalog_groups_sizes_filters_and_prices(self):
+        fn = scope["productos_editoriales"]
+        datos = [
+            {"nombre":"Polera", "categoria":"Poleras", "talla":"M", "precio":15000,"stock":1,"activo":True},
+            {"nombre":"Polera", "categoria":"Poleras", "talla":"S", "precio":14000,"stock":2,"activo":True},
+            {"nombre":"Polera", "categoria":"Poleras", "talla":"L", "precio":1000,"stock":0,"activo":True},
+            {"nombre":"Pantalón", "categoria":"Pantalones", "talla":"M", "precio":22000,"stock":1,"activo":True},
+            {"nombre":"Oculta", "categoria":"Poleras", "talla":"S", "precio":1,"stock":1,"activo":False},
+        ]
+        filas = fn(datos, "Poleras", "POLERA")
+        self.assertEqual(len(filas), 1)
+        self.assertEqual(filas[0]["tallas"], ["S", "M"])
+        self.assertEqual((filas[0]["min"], filas[0]["max"]), (14000,15000))
+        self.assertEqual(fn(datos, orden="Mayor precio")[0]["nombre"], "Pantalón")
+
+    def test_editorial_safe_urls_and_contrast(self):
+        self.assertEqual(scope["url_editorial"]("https://example.invalid/photo.png"),"https://example.invalid/photo.png")
+        for v in ("javascript:alert(1)", "https://user:pw@example.invalid/", "https://example.invalid/'", None):
+            self.assertEqual(scope["url_editorial"](v), "")
+        self.assertEqual(scope["contraste_editorial"]("#ffffff"), "#111111")
+        self.assertEqual(scope["contraste_editorial"]("#171717"), "#ffffff")
 
     def test_otp_request_only_authorized_and_correct_mode(self):
         fn = scope["solicitar_codigo_cuenta"]
