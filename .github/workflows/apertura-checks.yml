@@ -1,7 +1,7 @@
 name: Apertura catalogue preflight
 on:
   push:
-    branches: [release/apertura-catalogo, release/menu-cuenta, release/layout-editorial, release/contraste-cabecera, release/sobre-scene-one]
+    branches: [release/apertura-catalogo, release/menu-cuenta, release/layout-editorial, release/contraste-cabecera, release/sobre-scene-one, feature/dev004-turnstile]
   pull_request:
     branches: [main]
 permissions:
@@ -18,3 +18,36 @@ jobs:
         run: |
           python3 -m py_compile app/APP.py
           python3 -m unittest discover -s tests -p test_apertura.py -v
+          if [ -f app/turnstile.js ]; then node --input-type=module --check < app/turnstile.js; fi
+  captcha-sdk:
+    if: github.head_ref == 'feature/dev004-turnstile' || github.ref == 'refs/heads/feature/dev004-turnstile'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r requirements.txt
+      - name: Check component API and OTP serialization without network calls
+        run: |
+          python - <<'PY'
+          import streamlit as st
+          from supabase import create_client
+          from unittest.mock import patch
+          assert callable(st.components.v2.component)
+          auth = create_client("http://127.0.0.1:54321", "sb_publishable_"+"x"*32).auth
+          class StopRequest(Exception): pass
+          with patch.object(auth, "_request", side_effect=StopRequest) as request:
+              try:
+                  auth.sign_in_with_otp({"email":"example@example.invalid","options":{"should_create_user":False,"captcha_token":"mock-challenge"}})
+              except StopRequest:
+                  pass
+              assert request.call_count == 1
+              body = request.call_args.kwargs.get("body", {})
+              assert body.get("gotrue_meta_security", {}).get("captcha_token") == "mock-challenge", body
+              assert body.get("create_user") is False
+          print("CAPTCHA SDK serialization verified offline")
+          PY
