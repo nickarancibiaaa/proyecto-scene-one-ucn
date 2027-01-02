@@ -6,7 +6,7 @@ import re
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, MagicMock, patch
 
 src = Path(__file__).resolve().parents[1] / "app" / "APP.py"
 tree = ast.parse(src.read_text(encoding="utf-8"))
@@ -37,7 +37,7 @@ class OpeningTests(unittest.TestCase):
             self.assertFalse(scope["reservas_publicas_habilitadas"]())
 
     def test_public_route_does_not_render_checkout(self):
-        scope["st"] = Mock(session_state=State())
+        scope["st"] = MagicMock(session_state=State())
         scope["cfg"] = {}
         scope["vista_tienda"] = Mock()
         original = scope["vista_catalogo_apertura"]
@@ -51,7 +51,7 @@ class OpeningTests(unittest.TestCase):
             scope["vista_catalogo_apertura"] = original
 
     def test_public_catalog_has_no_reservation_actions(self):
-        scope["st"] = Mock(session_state=State())
+        scope["st"] = MagicMock(session_state=State())
         scope["estilos_editoriales"] = Mock()
         scope["encabezado_editorial"] = Mock(return_value="Catálogo")
         scope["portada_editorial"] = Mock()
@@ -64,7 +64,7 @@ class OpeningTests(unittest.TestCase):
         scope["panel_acceso_cuenta"].assert_not_called()
 
     def test_menu_account_opens_form(self):
-        scope["st"] = Mock(session_state=State())
+        scope["st"] = MagicMock(session_state=State())
         scope["estilos_editoriales"] = Mock()
         scope["encabezado_editorial"] = Mock(return_value="Mi cuenta")
         scope["catalogo_editorial"] = Mock()
