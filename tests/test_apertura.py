@@ -21,7 +21,10 @@ names = {"reservas_publicas_habilitadas", "separar_contextos_apertura",
          "marca_editorial_html", "encabezado_editorial", "portada_editorial", "estilos_editoriales", "txt_html", "sobre_scene_one_html", "vista_sobre_scene_one"}
 scope = {"html_lib": html_lib, "os": os, "re": re, "urlsplit": urlsplit, "ORDEN_TALLAS": ["XS","S","M","L","XL"], "NOMBRE_TIENDA": "SCENE ONE", "LIMITE_COMPROBANTE": 5*1024*1024,
          "BUCKET_COMPROBANTES": "comprobantes", "INSTAGRAM": "https://instagram.com/sceneoneclub"}
-scope["DEFAULT_CFG"] = ast.literal_eval(next(n.value for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "DEFAULT_CFG" for t in n.targets)))
+default_cfg = next(n.value for n in tree.body if isinstance(n, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id == "DEFAULT_CFG" for t in n.targets))
+scope["DEFAULT_CFG"] = {k.value: ast.literal_eval(v) for k, v in zip(default_cfg.keys, default_cfg.values)
+                        if isinstance(k, ast.Constant) and k.value.startswith("about_")}
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef)
                               and n.name in names], type_ignores=[]), str(src), "exec"), scope)
 
