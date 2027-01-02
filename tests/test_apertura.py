@@ -207,7 +207,7 @@ class OpeningTests(unittest.TestCase):
     def test_captcha_token_structural_validation(self):
         fn = scope["captcha_token_valido"]
         self.assertTrue(fn("challenge"))
-        for token in (None, "", "a b", "a\\nb", "x"*2049, 123):
+        for token in (None, "", "a b", "a"+chr(10)+"b", "x"*2049, 123):
             self.assertFalse(fn(token))
 
     def test_otp_eight_digits(self):
