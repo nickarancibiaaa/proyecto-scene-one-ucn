@@ -18,9 +18,10 @@ names = {"reservas_publicas_habilitadas", "separar_contextos_apertura",
          "cuentas_habilitadas", "correo_beta_autorizado", "codigo_otp_valido", "solicitar_codigo_cuenta",
          "correo_valido", "usuario_verificado", "cliente_auth", "panel_acceso_cuenta",
          "url_editorial", "color_editorial", "contraste_editorial", "productos_editoriales", "a_int", "clave_talla",
-         "marca_editorial_html", "encabezado_editorial", "portada_editorial", "estilos_editoriales", "txt_html"}
+         "marca_editorial_html", "encabezado_editorial", "portada_editorial", "estilos_editoriales", "txt_html", "sobre_scene_one_html", "vista_sobre_scene_one"}
 scope = {"html_lib": html_lib, "os": os, "re": re, "urlsplit": urlsplit, "ORDEN_TALLAS": ["XS","S","M","L","XL"], "NOMBRE_TIENDA": "SCENE ONE", "LIMITE_COMPROBANTE": 5*1024*1024,
          "BUCKET_COMPROBANTES": "comprobantes", "INSTAGRAM": "https://instagram.com/sceneoneclub"}
+scope["DEFAULT_CFG"] = ast.literal_eval(next(n.value for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "DEFAULT_CFG" for t in n.targets)))
 exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef)
                               and n.name in names], type_ignores=[]), str(src), "exec"), scope)
 
@@ -75,6 +76,42 @@ class OpeningTests(unittest.TestCase):
         scope["vista_catalogo_apertura"]({})
         scope["panel_acceso_cuenta"].assert_called_once_with(expandido=True)
         scope["catalogo_editorial"].assert_not_called()
+
+    def test_about_navigation_keeps_catalog_and_account_separate(self):
+        scope["st"] = MagicMock(session_state=State())
+        scope["estilos_editoriales"] = Mock()
+        scope["encabezado_editorial"] = Mock(return_value="Sobre nosotros")
+        scope["catalogo_editorial"] = Mock()
+        scope["panel_acceso_cuenta"] = Mock()
+        scope["vista_sobre_scene_one"] = Mock()
+        scope["vista_catalogo_apertura"]({})
+        scope["vista_sobre_scene_one"].assert_called_once_with({})
+        scope["catalogo_editorial"].assert_not_called()
+        scope["panel_acceso_cuenta"].assert_not_called()
+
+    def test_about_default_content_without_placeholder_images(self):
+        html = scope["sobre_scene_one_html"]({})
+        self.assertIn("Antofagasta", html)
+        self.assertIn("Nuestra historia", html)
+        self.assertIn("social runs", html)
+        self.assertNotIn("<img", html)
+
+    def test_about_editable_text_and_safe_optional_images(self):
+        # Test with the real escaping helper regardless of view-test mocks.
+        original = scope["txt_html"]
+        scope["txt_html"] = lambda t: html_lib.escape(t or "").replace("\\n", "<br>")
+        try:
+            html = scope["sobre_scene_one_html"]({"about_titulo":"Nuestra historia <script>",
+                "about_intro":"Texto propio", "about_foto_historia":"https://example.invalid/historia.webp",
+                "about_foto_comunidad":"javascript:alert(1)", "about_drops":""})
+            self.assertIn("&lt;script&gt;", html)
+            self.assertNotIn("<script>", html)
+            self.assertIn("Texto propio", html)
+            self.assertIn('src="https://example.invalid/historia.webp"', html)
+            self.assertNotIn("javascript:", html)
+            self.assertNotIn("Colecciones con identidad", html)
+        finally:
+            scope["txt_html"] = original
 
     def test_banner_contrast_overrides_general_text_color(self):
         scope["st"] = MagicMock(session_state=State())
