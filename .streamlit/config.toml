@@ -1,18 +1,10 @@
 [theme]
-# Color principal (para botones, barras de carga, etc)
-primaryColor = "#412206"
-
-# Color de fondo de la página principal
-backgroundColor = "#121212"
-
-# Color de fondo secundario (para la barra lateral o cajitas)
-secondaryBackgroundColor = "#2B2622"
-
-# Color de las letras
-textColor = "#E0E0E0"
-
-# Tipo de letra 
+# Tema base neutro para los controles nativos de Streamlit.
+# Colores, tipografías, imágenes y textos comerciales siguen administrándose
+# en Diseño y se aplican desde public.config.
+base = "light"
+primaryColor = "#171717"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f3f3f3"
+textColor = "#171717"
 font = "sans serif"
-
-#color botones
-button = "#8B4513"
