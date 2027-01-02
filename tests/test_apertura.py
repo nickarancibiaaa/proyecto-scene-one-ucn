@@ -15,7 +15,7 @@ compile(tree, str(src), "exec")
 names = {"reservas_publicas_habilitadas", "separar_contextos_apertura",
          "vista_catalogo_apertura", "formato_comprobante", "bucket_privado_comprobantes",
          "subir_imagen", "leer_comprobante", "pagina_publica", "limpiar_acceso_cuenta",
-         "cuentas_habilitadas", "correo_beta_autorizado", "codigo_otp_valido", "solicitar_codigo_cuenta",
+         "cuentas_habilitadas", "correo_beta_autorizado", "codigo_otp_valido", "solicitar_codigo_cuenta", "captcha_token_valido",
          "correo_valido", "usuario_verificado", "cliente_auth", "panel_acceso_cuenta",
          "url_editorial", "color_editorial", "contraste_editorial", "productos_editoriales", "a_int", "clave_talla",
          "marca_editorial_html", "encabezado_editorial", "portada_editorial", "estilos_editoriales", "txt_html", "sobre_scene_one_html", "vista_sobre_scene_one"}
@@ -182,25 +182,33 @@ class OpeningTests(unittest.TestCase):
 
     def test_otp_request_only_authorized_and_correct_mode(self):
         fn = scope["solicitar_codigo_cuenta"]
-        original = scope["cliente_auth"]
         client = Mock()
         scope["cliente_auth"] = lambda: client
-        try:
-            with patch.dict(os.environ, {"SCENE_ONE_ACCOUNTS_ENABLED": "true",
-                                         "SCENE_ONE_BETA_EMAILS": "a@example.invalid"}, clear=True):
-                self.assertFalse(fn("b@example.invalid", True))
-                client.auth.sign_in_with_otp.assert_not_called()
-                self.assertTrue(fn(" A@example.invalid ", False))
-                client.auth.sign_in_with_otp.assert_called_with(
-                    {"email": "a@example.invalid", "options": {"should_create_user": False}})
-                self.assertTrue(fn("a@example.invalid", True))
-                client.auth.sign_in_with_otp.assert_called_with(
-                    {"email": "a@example.invalid", "options": {"should_create_user": True}})
-            with patch.dict(os.environ, {}, clear=True):
-                self.assertFalse(fn("a@example.invalid", True))
-            self.assertEqual(client.auth.sign_in_with_otp.call_count, 2)
-        finally:
-            scope["cliente_auth"] = original
+        env = {"SCENE_ONE_ACCOUNTS_ENABLED": "true", "SCENE_ONE_BETA_EMAILS": "a@example.invalid",
+               "SCENE_ONE_TURNSTILE_SITE_KEY": "example-public-key"}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertFalse(fn("b@example.invalid", True, "challenge"))
+            self.assertFalse(fn("a@example.invalid", True))
+            self.assertFalse(fn("a@example.invalid", True, "bad token"))
+            client.auth.sign_in_with_otp.assert_not_called()
+            self.assertTrue(fn(" A@example.invalid ", False, "challenge"))
+            client.auth.sign_in_with_otp.assert_called_with(
+                {"email":"a@example.invalid","options":{"should_create_user":False,"captcha_token":"challenge"}})
+            self.assertTrue(fn("a@example.invalid", True, "new-challenge"))
+            client.auth.sign_in_with_otp.assert_called_with(
+                {"email":"a@example.invalid","options":{"should_create_user":True,"captcha_token":"new-challenge"}})
+        env.pop("SCENE_ONE_TURNSTILE_SITE_KEY")
+        with patch.dict(os.environ, env, clear=True):
+            self.assertFalse(fn("a@example.invalid", True, "challenge"))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(fn("a@example.invalid", True, "challenge"))
+        self.assertEqual(client.auth.sign_in_with_otp.call_count, 2)
+
+    def test_captcha_token_structural_validation(self):
+        fn = scope["captcha_token_valido"]
+        self.assertTrue(fn("challenge"))
+        for token in (None, "", "a b", "a\\nb", "x"*2049, 123):
+            self.assertFalse(fn(token))
 
     def test_otp_eight_digits(self):
         self.assertTrue(scope["codigo_otp_valido"]("01234567"))
