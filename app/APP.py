@@ -1843,6 +1843,7 @@ def admin_diseno(cfg):
 
     st.divider()
     st.subheader("Imágenes")
+    st.caption("El logo público se presenta sobre una base oscura; se recomienda una versión blanca o clara del logotipo.")
     logo = st.file_uploader("Logo de la tienda (encabezado público y panel)", type=["png", "jpg", "jpeg", "webp"])
     foto = st.file_uploader("Foto de fondo del banner (opcional)", type=["png", "jpg", "jpeg", "webp"])
     if cfg.get("banner_url") and st.checkbox("Quitar foto actual del banner"):
@@ -2061,15 +2062,30 @@ def estilos_editoriales(cfg):
     st.markdown(f"""<style>
     [data-testid="stMainBlockContainer"] {{max-width: 100%; padding: 2rem 2.5rem 3rem;}}
     .stApp {{background: {fondo};}}
-    .st-key-scene_header {{border-bottom: 1px solid {texto}30; padding-bottom: .85rem;}}
-    .st-key-scene_header [role="radiogroup"] {{justify-content:center; gap: 1.4rem; flex-wrap: wrap;}}
-    .st-key-scene_header [data-testid="stImage"] {{display:flex; justify-content:center;}}
-    .st-key-scene_header [data-testid="stImage"] img {{max-height:64px; width:auto; object-fit:contain;}}
-    .scene-wordmark {{text-align:center; font-size:clamp(1.25rem,3vw,2rem); font-weight:800; letter-spacing:.24em; color:{texto};}}
+    .st-key-scene_header {{border-bottom: 1px solid {texto}30; padding-bottom: .65rem;}}
+    .scene-brand {{display:flex; align-items:center; gap:.85rem; min-height:52px;}}
+    .scene-logo {{display:flex; align-items:center; justify-content:center; flex:0 0 auto; width:110px; height:52px;
+        background:#171717; color:#fff; padding:8px 12px; box-sizing:border-box;}}
+    .scene-logo img {{display:block; max-width:100%; max-height:36px; width:auto; height:auto; object-fit:contain;}}
+    .scene-wordmark {{text-align:left; font-size:clamp(1rem,1.5vw,1.35rem); font-weight:800; letter-spacing:.16em; color:{texto};}}
+    .st-key-scene_navegacion button {{min-height:44px; background:transparent!important; border:0!important; border-radius:0!important;
+        color:{texto}!important; font-weight:600; padding:.55rem 1rem;}}
+    .st-key-scene_navegacion button p {{color:{texto}!important; font-size:.95rem;}}
+    .st-key-scene_navegacion button[aria-pressed="true"] {{box-shadow:inset 0 -2px 0 {texto};}}
+    .st-key-scene_navegacion button:hover {{background:{texto}08!important;}}
+    .st-key-scene_navegacion button:focus-visible {{outline:2px solid {texto}; outline-offset:2px;}}
     .scene-hero {{position:relative; min-height:clamp(340px,61vw,660px); display:flex; flex-direction:column; justify-content:flex-end;
       padding:clamp(20px,5vw,76px); background-size:cover; background-position:center; overflow:hidden;}}
-    .scene-hero h1 {{font-size:clamp(2.3rem,6vw,5.5rem)!important; font-weight:800; line-height:1; margin:0; max-width:850px;}}
-    .scene-hero p {{font-size:clamp(.9rem,1.6vw,1.15rem); max-width:620px; margin: .8rem 0 0;}}
+    .scene-hero h1 {{font-size:clamp(2.3rem,6vw,5.5rem)!important; font-weight:800; line-height:1.04; margin:0; max-width:850px; padding:0;}}
+    .scene-hero p {{font-size:clamp(.95rem,1.6vw,1.15rem); max-width:620px; margin:.8rem 0 0;}}
+    /* Rules scoped to the hero override Streamlit's global typography colors. */
+    .stApp [data-testid="stMarkdownContainer"] .scene-hero.scene-hero-photo,
+    .stApp [data-testid="stMarkdownContainer"] .scene-hero.scene-hero-photo * ,
+    .stApp .scene-hero.scene-hero-dark, .stApp .scene-hero.scene-hero-dark * {{color:#ffffff!important;}}
+    .stApp [data-testid="stMarkdownContainer"] .scene-hero.scene-hero-light,
+    .stApp [data-testid="stMarkdownContainer"] .scene-hero.scene-hero-light * {{color:#111111!important;}}
+    .scene-hero-photo h1,.scene-hero-photo p,.scene-hero-photo .scene-kicker {{text-shadow:0 2px 12px rgba(0,0,0,.65);}}
+    .scene-hero-photo .scene-kicker {{opacity:1;}}
     .scene-kicker {{font-size:.72rem; font-weight:700; letter-spacing:.18em; text-transform:uppercase; margin-bottom:.8rem;}}
     .scene-grid {{display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap: 1.6rem 1rem;}}
     .scene-product {{min-width:0;}}
@@ -2087,39 +2103,53 @@ def estilos_editoriales(cfg):
     @media (max-width:640px) {{
        [data-testid="stMainBlockContainer"] {{padding:1.25rem .9rem 2rem;}}
        .scene-grid {{grid-template-columns:repeat(2,minmax(0,1fr)); gap:1.2rem .65rem;}}
-       .st-key-scene_header [role="radiogroup"] {{gap:.45rem;}}
+       .scene-brand {{min-height:44px;}}
+       .scene-logo {{width:90px; height:44px; padding:6px 10px;}}
+       .st-key-scene_navegacion button {{padding:.5rem .65rem;}}
        .scene-hero {{min-height:360px;}}
     }}
     </style>""", unsafe_allow_html=True)
 
 
+def marca_editorial_html(cfg):
+    nombre = txt_html(cfg.get("nombre_tienda") or NOMBRE_TIENDA)
+    logo = url_editorial(cfg.get("logo_url"))
+    if not logo:
+        return f'<div class="scene-brand"><div class="scene-wordmark">{nombre}</div></div>'
+    # Keep the original uploaded artwork; the dark backing gives a white logo contrast.
+    src = html_lib.escape(logo, quote=True)
+    alt = html_lib.escape(str(cfg.get("nombre_tienda") or NOMBRE_TIENDA), quote=True)
+    return (f'<div class="scene-brand"><span class="scene-logo"><img src="{src}" alt="{alt}"></span>'
+            f'<span class="scene-wordmark">{nombre}</span></div>')
+
+
 def encabezado_editorial(cfg):
     with st.container(key="scene_header"):
-        logo = url_editorial(cfg.get("logo_url"))
-        if logo:
-            st.image(logo, width=150)
-        else:
-            st.markdown("<div class='scene-wordmark'>" + txt_html(cfg.get("nombre_tienda") or NOMBRE_TIENDA) + "</div>", unsafe_allow_html=True)
-        return st.radio("Navegación de la tienda", ["Inicio", "Catálogo", "Mi cuenta"], horizontal=True,
-                        label_visibility="collapsed", key="scene_navegacion")
+        marca, menu = st.columns([2, 3], vertical_alignment="center")
+        with marca:
+            st.markdown(marca_editorial_html(cfg), unsafe_allow_html=True)
+        with menu:
+            return st.segmented_control("Navegación de la tienda", ["Inicio", "Catálogo", "Mi cuenta"],
+                                        default="Inicio", label_visibility="collapsed",
+                                        key="scene_navegacion") or "Inicio"
 
 
 def portada_editorial(cfg, hay_productos):
     banner = url_editorial(cfg.get("banner_url"))
     color = color_editorial(cfg.get("color_banner"), "#171717")
     fondo = color
-    tinta = contraste_editorial(color)
+    clase = "scene-hero-dark" if contraste_editorial(color) == "#ffffff" else "scene-hero-light"
     if banner:
-        fondo = f"linear-gradient(0deg,rgba(0,0,0,.58),rgba(0,0,0,.08)),url('{banner}') center/cover"
-        tinta = "#ffffff"
+        fondo = f"linear-gradient(90deg,rgba(0,0,0,.48),transparent 78%),linear-gradient(0deg,rgba(0,0,0,.56),transparent 75%),url('{banner}') center/cover"
+        clase = "scene-hero-photo"
     titulo = cfg.get("titulo") if hay_productos else (cfg.get("nombre_tienda") or NOMBRE_TIENDA)
     subtitulo = cfg.get("subtitulo") if hay_productos else "Descubre la escena. Próximamente nuevas prendas."
-    html = f'<section class="scene-hero" style="background:{fondo};color:{tinta}">'
+    html = f'<section class="scene-hero {clase}" style="background:{fondo}">'
     html += f'<div class="scene-kicker">{txt_html(cfg.get("nombre_tienda") or NOMBRE_TIENDA)}</div>'
     if titulo:
-        html += f'<h1 style="color:{tinta}!important">{txt_html(titulo)}</h1>'
+        html += f'<h1>{txt_html(titulo)}</h1>'
     if subtitulo:
-        html += f'<p style="color:{tinta}!important">{txt_html(subtitulo)}</p>'
+        html += f'<p>{txt_html(subtitulo)}</p>'
     st.markdown(html + "</section>", unsafe_allow_html=True)
 
 
