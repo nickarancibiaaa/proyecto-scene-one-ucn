@@ -1951,11 +1951,44 @@ def codigo_otp_valido(token):
     return isinstance(token, str) and re.fullmatch(r"[0-9]{8}", token.strip()) is not None
 
 
-def solicitar_codigo_cuenta(correo, registro):
+def captcha_token_valido(token):
+    # Structural check only; Supabase must validate authenticity with Cloudflare.
+    return isinstance(token, str) and 0 < len(token) <= 2048 and not any(x.isspace() for x in token)
+
+
+@st.cache_resource
+def componente_turnstile():
+    return st.components.v2.component(
+        "scene_one_turnstile",
+        html='<div class="scene-captcha"><div class="scene-captcha-mount"></div><div class="scene-captcha-status" role="status"></div><button type="button" class="scene-captcha-retry">Reintentar verificación</button></div>',
+        css=".scene-captcha{max-width:100%;padding:.5rem 0}.scene-captcha-status{font-size:.85rem}.scene-captcha-retry{font:inherit;font-size:.85rem;background:transparent;border:1px solid currentColor;padding:.4rem .65rem;margin-top:.35rem}",
+        js=Path(__file__).with_name("turnstile.js").read_text(encoding="utf-8"),
+        isolate_styles=False,
+    )
+
+
+def captcha_cuenta(sitekey):
+    if not sitekey:
+        return None
+    if "cuenta_captcha_nonce" not in st.session_state:
+        st.session_state.cuenta_captcha_nonce = uuid.uuid4().hex
+    resultado = componente_turnstile()(
+        data={"sitekey": sitekey},
+        default={"token": None},
+        on_token_change=lambda: None,
+        key="cuenta_turnstile_" + st.session_state.cuenta_captcha_nonce,
+    )
+    return resultado.token if captcha_token_valido(resultado.token) else None
+
+
+def solicitar_codigo_cuenta(correo, registro, captcha_token=None):
     correo = correo.strip().casefold()
     if not cuentas_habilitadas() or not correo_valido(correo) or not correo_beta_autorizado(correo):
         return False
-    cliente_auth().auth.sign_in_with_otp({"email": correo, "options": {"should_create_user": bool(registro)}})
+    if not os.environ.get("SCENE_ONE_TURNSTILE_SITE_KEY", "").strip() or not captcha_token_valido(captcha_token):
+        return False
+    cliente_auth().auth.sign_in_with_otp({"email": correo, "options": {
+        "should_create_user": bool(registro), "captcha_token": captcha_token}})
     return True
 
 
@@ -1996,24 +2029,37 @@ def panel_acceso_cuenta(expandido=False):
     with st.expander("Mi cuenta · Iniciar sesión / Registrarse", expanded=expandido or bool(pendiente)):
         st.caption("Ingresa con tu correo y un código de seguridad, sin contraseña.")
         st.caption("Acceso en beta cerrada. Por ahora solo pueden ingresar participantes autorizados.")
+        sitekey = os.environ.get("SCENE_ONE_TURNSTILE_SITE_KEY", "").strip()
+        if not sitekey:
+            st.info("Estamos preparando la verificación de seguridad. El catálogo sigue disponible.")
+            return
+        # Keep the component outside the form so its state reaches Python before submission.
+        captcha_token = captcha_cuenta(sitekey)
         with st.form("cuenta_solicitud"):
             modo = st.radio("¿Cómo quieres continuar?", ["Iniciar sesión", "Crear cuenta"], horizontal=True,
                             key="cuenta_modo")
             correo = st.text_input("Correo electrónico", max_chars=254, key="cuenta_correo")
-            enviar = st.form_submit_button("Enviar código", use_container_width=True)
+            enviar = st.form_submit_button("Enviar código", use_container_width=True,
+                                           disabled=not captcha_token_valido(captcha_token))
         if enviar:
-            st.session_state.pop("cuenta_correo_pendiente", None)
             if not correo_valido(correo):
                 st.warning("Escribe un correo válido.")
+            elif time.monotonic() < st.session_state.get("cuenta_reenvio_en", 0):
+                st.warning("Espera antes de solicitar otro código (60 segundos entre envíos).")
             else:
+                # A challenge must be replaced after each attempted request, even on failure.
+                st.session_state.cuenta_captcha_nonce = uuid.uuid4().hex
                 try:
-                    if solicitar_codigo_cuenta(correo, modo == "Crear cuenta"):
+                    if solicitar_codigo_cuenta(correo, modo == "Crear cuenta", captcha_token):
                         st.session_state.cuenta_correo_pendiente = correo.strip().casefold()
-                        st.success("Revisa tu correo e ingresa el código recibido.")
+                        st.session_state.cuenta_reenvio_en = time.monotonic() + 60
+                        st.session_state.cuenta_aviso = "Revisa tu correo e ingresa el código recibido."
                     else:
-                        st.info("El acceso aún está limitado a participantes autorizados.")
+                        st.session_state.cuenta_aviso = "Verifica el acceso autorizado y completa la comprobación de seguridad."
                 except Exception:
-                    st.error("No pudimos enviar el código. Comprueba que tu cuenta esté autorizada o intenta más tarde.")
+                    st.session_state.cuenta_reenvio_en = time.monotonic() + 60
+                    st.session_state.cuenta_aviso = "No pudimos confirmar el envío. Revisa tu correo o intenta nuevamente después de 60 segundos."
+                st.rerun()
         pendiente = st.session_state.get("cuenta_correo_pendiente")
         if pendiente:
             with st.form("cuenta_verificacion", clear_on_submit=True):
